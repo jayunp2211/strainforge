@@ -7,6 +7,9 @@ DATABASE_URL = (os.environ.get("DATABASE_URL") or os.environ.get("DATABASE_POSTG
 # Changes on every Vercel deploy, so browsers and the CDN fetch fresh CSS/JS after each release.
 ASSET_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL_DEPLOYMENT_ID") or "dev")[:12]
 
+# Vercel Web Analytics: only load the script when running on Vercel (it is served by the platform).
+WEB_ANALYTICS = bool(os.environ.get("VERCEL")) and os.environ.get("WEB_ANALYTICS", "1") != "0"
+
 SITE_URL = os.environ.get("SITE_URL", "https://strainforge.vercel.app").rstrip("/")
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "1") != "0"
 

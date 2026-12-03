@@ -83,5 +83,9 @@
 <script>(() => { const sel = document.getElementById('wsSel'), go = document.getElementById('wsGo'); if (!sel || !go) return; const start = sel.value; go.hidden = true; sel.addEventListener('change', () => { go.hidden = sel.value === start; }); })();</script>
 <script src="/static/units.js?v={{ config.ASSET_VERSION }}"></script>
 {% block scripts %}{% endblock %}
+{% if config.WEB_ANALYTICS %}
+<script>window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };</script>
+<script defer src="/_vercel/insights/script.js"></script>
+{% endif %}
 </body>
 </html>

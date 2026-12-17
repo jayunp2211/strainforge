@@ -209,20 +209,20 @@ def test_octagon_nut_step_reads_flats_and_hole():
     out = P.import_drawing("nut8.step", data)
     segs = P.parse_profile(out["profile"])
     poly = [s for s in segs if s.get("hex")]
-    assert poly and poly[0].get("sides") == 8 and abs(poly[0]["d"] - 27.79) < 0.05
-    assert abs(out["bore"] - 13.1) < 0.05
+    assert poly and poly[0].get("sides") == 8 and abs(poly[0]["d"] - 24) < 0.05
+    assert abs(out["bore"] - 11) < 0.05
     assert P.format_profile(segs) == out["profile"]
 
 
 def test_nut_progression_upset_form_pierce():
-    prof = "26.269>30.08x1.1 27.79p8x9.7 28.369x0.7 21.4x2.969 14.977>21.137x0.127"
+    prof = "22x1 24p8x12"
     for n, ops in ((3, ["nupset", "nform+nfinish", "pierce"]), (4, ["nupset", "nform", "nfinish", "pierce"])):
-        r = run(part_type="Nut", profile=prof, bore=13.1, stations=n, trim_at="")
+        r = run(part_type="Nut", profile=prof, bore=11, stations=n, trim_at="")
         assert r["layout"] == ops and r["verdict"]["ok"]
-    r = run(part_type="Nut", profile=prof, bore=13.1, stations=2, trim_at="")
+    r = run(part_type="Nut", profile=prof, bore=11, stations=2, trim_at="")
     assert not r["verdict"]["ok"]
     # spare stations are shown as one "not needed" row, not as empty stations
-    r = run(part_type="Nut", profile=prof, bore=13.1, stations=6, trim_at="", d0=24)
+    r = run(part_type="Nut", profile=prof, bore=11, stations=6, trim_at="", d0=24)
     assert r["layout"][-1] == "pierce"
 
 

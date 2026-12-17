@@ -165,6 +165,12 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
             if i.get("kind") == "select":
                 opt = next((o for o in i["options"] if str(o["value"] if isinstance(o, dict) else o) == str(v)), None)
                 c = cell(opt["label"] if isinstance(opt, dict) else (opt if opt is not None else (v or "—")))
+            elif i.get("kind") == "profile":
+                c = cell(str(v or "—"))
+            elif i.get("kind") == "template":
+                from .progression import read_template
+                tp = read_template(v)
+                c = cell(tp["name"] if tp else "None (new layout)")
             elif i.get("kind") == "preset":
                 try:
                     c = cell(i["options"][int(v)]["label"])
@@ -173,7 +179,7 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
                 u = ""
             elif is_num(v):
                 c = _typed(v, U, u)
-            elif i.get("placeholder"):
+            elif i.get("placeholder") and i["placeholder"] != "optional":
                 a = auto.get(i["key"])
                 c = cell("auto " + fmt(U.out(a, u)), U.out(a, u), auto_decimals(U.out(a, u))) if is_num(a) else cell("auto")
             else:
@@ -327,10 +333,7 @@ def model_from_source(src: dict, U: Units) -> dict:
         values = src.get("values")
         if not isinstance(values, dict):
             raise ValueError("Send the inputs as values")
-        keys = {i["key"] for i in bt["inputs"]}
-        values = {k: (v[:80] if isinstance(v, str) else v) for k, v in values.items()
-                  if k in keys and (v is None or isinstance(v, (int, float, str)))}
-        return tool_model(bt, values, U)
+        return tool_model(bt, builtin.clean_values(bt, values), U)
     return calc_model(src.get("process", 6), src.get("shape", 11), str(src.get("material") or "CuZr")[:80],
                       src.get("inputs") if isinstance(src.get("inputs"), dict) else {}, src.get("custom"), U)
 

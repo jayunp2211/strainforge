@@ -202,3 +202,31 @@ def test_workspace_material_values_are_used():
 def test_station_links_open_the_force_calculator():
     links = [l for row in run()["tables"][0]["rows"] if isinstance(row[-1], list) for l in row[-1]]
     assert links and all(l["href"].startswith("/calculator?") and "p=" in l["href"] for l in links)
+
+
+def test_octagon_nut_step_reads_flats_and_hole():
+    data = (Path(__file__).parent / "data" / "nut8.step").read_bytes()
+    out = P.import_drawing("nut8.step", data)
+    segs = P.parse_profile(out["profile"])
+    poly = [s for s in segs if s.get("hex")]
+    assert poly and poly[0].get("sides") == 8 and abs(poly[0]["d"] - 27.79) < 0.05
+    assert abs(out["bore"] - 13.1) < 0.05
+    assert P.format_profile(segs) == out["profile"]
+
+
+def test_nut_progression_upset_form_pierce():
+    prof = "26.269>30.08x1.1 27.79p8x9.7 28.369x0.7 21.4x2.969 14.977>21.137x0.127"
+    for n, ops in ((3, ["nupset", "nform+nfinish", "pierce"]), (4, ["nupset", "nform", "nfinish", "pierce"])):
+        r = run(part_type="Nut", profile=prof, bore=13.1, stations=n, trim_at="")
+        assert r["layout"] == ops and r["verdict"]["ok"]
+    r = run(part_type="Nut", profile=prof, bore=13.1, stations=2, trim_at="")
+    assert not r["verdict"]["ok"]
+    # spare stations are shown as one "not needed" row, not as empty stations
+    r = run(part_type="Nut", profile=prof, bore=13.1, stations=6, trim_at="", d0=24)
+    assert r["layout"][-1] == "pierce"
+
+
+def test_short_head_gets_no_needless_preform():
+    r = run(profile="16x3 10x30", stations=5, trim_at="")
+    assert "preform" not in r["layout"]
+    assert any("Not needed" in str(row[1]) for row in r["tables"][0]["rows"])

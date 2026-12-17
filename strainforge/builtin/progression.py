@@ -14,7 +14,7 @@ from ..calc import DEFAULT_MATERIALS
 from ..drawings import Sk
 
 MATS = {m["name"]: m for m in DEFAULT_MATERIALS}
-PART_TYPES = ["Hex head bolt", "Hex flange bolt", "Socket head screw", "Recess head screw", "Rivet or headed pin",
+PART_TYPES = ["Nut", "Hex head bolt", "Hex flange bolt", "Socket head screw", "Recess head screw", "Rivet or headed pin",
               "Stepped shaft (no head)", "Other"]
 
 INPUTS = [
@@ -22,6 +22,8 @@ INPUTS = [
      "hint": "Templates are grouped by type, so a later part of the same type can start from this one"},
     {"key": "profile", "label": "Final part, head end first", "kind": "profile", "group": "part", "maxlen": 600,
      "hint": "Check the drawing above the list: segment numbers match the rows"},
+    {"key": "bore", "label": "Hole through the part", "unit": "mm", "group": "part", "placeholder": "none",
+     "hint": "For a nut or any pierced part: the hole Ø after piercing. Read from a STEP model when it has one"},
     {"key": "hexmethod", "label": "Hex made by", "kind": "select", "group": "part",
      "options": [{"value": "trim", "label": "Trimming (upset round, then trim)"}, {"value": "form", "label": "Forming in the die (no trim)"}],
      "hint": "Only used when the part has a hex segment"},
@@ -58,7 +60,7 @@ INPUTS = [
      "hint": "A template keeps its station layout and reuses its non-perishable tools where the new sizes fit"},
 ]
 EXAMPLE = {"part_type": "Hex flange bolt", "profile": "13hx7 21x2.5 10x12 8.9x28", "hexmethod": "trim", "recess": "none",
-           "rd": None, "rdepth": None, "material": "23B2", "mat_C": None, "mat_n": None, "mat_Rm": None, "d0": None, "phi0": 0.05, "mu": 0.1, "stations": 4, "trim_at": "",
+           "bore": None, "rd": None, "rdepth": None, "material": "23B2", "mat_C": None, "mat_n": None, "mat_Rm": None, "d0": None, "phi0": 0.05, "mu": 0.1, "stations": 4, "trim_at": "",
            "square": "auto", "combine": "yes", "capacity": None, "s_free": 2.3, "s_guided": 4.5, "phi_open": 0.35,
            "phi_trap": 1.2, "xi_max": 75, "tpl": ""}
 GROUPS = [
@@ -108,7 +110,8 @@ NOTES = [
      "Check critical stations in the force calculator or by simulation."),
 ]
 SHORT = {"square": "Square", "extrude": "Extrude", "extrude2": "Extrude 2", "preform": "Preform", "head": "Head",
-         "recess": "Recess", "trim": "Trim", "trim2": "Finish trim", "idle": "Not used"}
+         "recess": "Recess", "trim": "Trim", "trim2": "Finish trim", "idle": "Not used",
+         "nsquare": "Square", "nupset": "Upset", "nform": "Form", "nform2": "Form 2", "nfinish": "Finish", "pierce": "Pierce"}
 
 
 def _num(v, lo=None, hi=None):
@@ -153,7 +156,14 @@ def calculate(values: dict) -> dict:
     mu = 0.1 if mu is None else mu
     recess = values.get("recess") if values.get("recess") in ("none", "hex", "round") else "none"
     rd, rdepth = _num(values.get("rd"), 0.1, 200), _num(values.get("rdepth"), 0.1, 200)
-    r = P.generate(part, mat=m, d0=_num(values.get("d0"), 0.5, 200), stations=stations, mu=mu,
+    bore = _num(values.get("bore"), 0.5, 200)
+    if bore:
+        r = P.generate_nut(part, mat=m, bore=bore, d0=_num(values.get("d0"), 0.5, 200), stations=stations, mu=mu,
+                           limits=limits, template=tpl)
+        if str(values.get("trim_at") or "").strip():
+            r["notes"].append("A pierced part has its flats formed in the die, so the trimming station isn't used.")
+    else:
+        r = P.generate(part, mat=m, d0=_num(values.get("d0"), 0.5, 200), stations=stations, mu=mu,
                    square=values.get("square") if values.get("square") in ("auto", "yes", "no") else "auto",
                    combine="no" if values.get("combine") == "no" else "yes",
                    hexmethod="form" if values.get("hexmethod") == "form" else "trim",
@@ -289,7 +299,20 @@ def calculate(values: dict) -> dict:
         {"label": "Sum of station loads", "value": total_F, "unit": "kN"},
         {"label": "Total energy", "value": total_W, "unit": "kJ"},
     ]
-    if r["scrap"]:
+    if r.get("nut"):
+        out["values"] = [
+            {"label": "Part volume (less the hole)", "value": r["V_part"], "unit": "mm³"},
+            {"label": "Pierce slug", "value": r["slug"], "unit": "mm³", "note": f"Ø{P.g(bore, 2)} × {P.g(r['t_web'], 2)} mm web"},
+            {"label": "Blank volume", "value": r["V_blank"], "unit": "mm³", "note": "part plus slug", "key": True},
+            {"label": "Wire Ø d0", "value": r["d0"], "unit": "mm", "note": "your value" if _num(values.get("d0"), 0.5, 200)
+             else "blank about 1.1 × as long as thick", "key": True},
+            {"label": "Cut-off length L0", "value": r["L0"], "unit": "mm", "key": True},
+            {"label": "Blank length / Ø", "value": r["s0"], "unit": "", "decimals": 2},
+            {"label": "Total strain φ", "value": r["phi_head"], "unit": "", "decimals": 3},
+            {"label": "Sum of station loads", "value": total_F, "unit": "kN"},
+            {"label": "Total energy", "value": total_W, "unit": "kJ"},
+        ]
+    elif r["scrap"]:
         out["values"].insert(2, {"label": "Trim scrap", "value": r["scrap"], "unit": "mm³"})
     mq = {"m": md.get("name") or "Custom", "mC": md["C"], "mn": md["n"]}
     if md.get("Rm"):
@@ -304,10 +327,17 @@ def calculate(values: dict) -> dict:
         cut["cells"]["C47"] = md["Rm"]
     rows = [["Cut-off", f"Shear Ø{P.g(r['d0'], 2)} × {P.g(r['L0'], 2)} mm", r["d0"], r["L0"], None, None,
              r["d0"] ** 2 * 3.141592653589793 / 4 * 0.8 * m.Rm / 1000, None, [link(cut, "Cut-off")]]]
+    idle = [st["n"] for st in r["stations"] if st["op"] == "idle"]
     for st in r["stations"]:
+        if st["op"] == "idle":
+            continue
         rows.append([f"Station {st['n']}", st["name"], st["D"], st["H"], st["phi"], st["s"],
                      st["F"] if st["op"] != "idle" else None, st["W"] if st["op"] != "idle" else None,
                      [link(c, c["label"]) for c in st.get("calc", [])] or "—"])
+    if idle:
+        rows.append([f"Station {idle[0]}" if len(idle) == 1 else f"Stations {idle[0]}–{idle[-1]}",
+                     "Not needed: the part is finished earlier (leave empty or use for a later size)",
+                     None, None, None, None, None, None, "—"])
     out["tables"].append({"title": "Progression", "sub": "Station by station",
                           "columns": [{"label": "Station", "text": True}, {"label": "Operation", "text": True},
                                       {"label": "Formed Ø", "unit": "mm", "decimals": 2}, {"label": "Height", "unit": "mm", "decimals": 2},
@@ -389,9 +419,25 @@ def _rows(r):
     return rows
 
 
+def _holes(sk, shape, x0, cy, h, scale):
+    """Recesses pressed in from each face, or the pierced hole right through."""
+    if shape.get("through"):
+        rw = shape["through"] * scale / 2
+        sk.rect(x0, cy - rw, h * scale, 2 * rw, "bore")
+        return
+    hole = shape.get("hole")
+    if hole:
+        rw = hole["d"] * scale / 2
+        if hole.get("top"):
+            sk.rect(x0, cy - rw, hole["top"] * scale, 2 * rw, "bore")
+        if hole.get("bot"):
+            sk.rect(x0 + (h - hole["bot"]) * scale, cy - rw, hole["bot"] * scale, 2 * rw, "bore")
+
+
 def progression_svg(r) -> str:
-    """Stations stacked top to bottom, each part lying with its head to the left, load and pressure beside it."""
-    rows = _rows(r)
+    """Stations stacked top to bottom, each part lying with its head to the left, load and pressure beside it.
+    Stations the part doesn't need are left out of the drawing (the table says so)."""
+    rows = [x for x in _rows(r) if not x.get("idle")]
     outs = [_outline(x["shape"], r["d0"]) for x in rows]
     Lmax = max(o[1] for o in outs) or 1
     Dmax = max((max(p[0] for p in o[0]) * 2 if o[0] else 1) for o in outs) or 1
@@ -423,6 +469,7 @@ def progression_svg(r) -> str:
         if rec:
             rw = rec["deq"] * scale / 2
             sk.rect(x0, cy - rw, rec["depth"] * scale, 2 * rw, "bore")
+        _holes(sk, row["shape"], x0, cy, h, scale)
         sk.hcl(cy, x0 - 8, x0 + h * scale + 8)
     return sk.svg("Progression: the part at every station, head to the left")
 
@@ -473,6 +520,7 @@ def tooling_svg(r) -> str:
         top = [(x0 + y * scale, cy - x * scale) for x, y in pts]
         bot = [(x0 + y * scale, cy + x * scale) for x, y in reversed(pts)]
         sk.poly(top + bot, "wp")
+        _holes(sk, row["shape"], x0, cy, h, scale)
         sk.hcl(cy, x0 - 10, x0 + h * scale + 0.15 * Lmax * scale + 6)
     return sk.svg("Generic tooling: punch to the left, die to the right, sizes from the tool list")
 
@@ -495,6 +543,9 @@ def part_svg(part, r) -> str:
     if r["rec"]:
         rw = r["rec"]["deq"] * scale / 2
         sk.rect(cx - rw, top, 2 * rw, r["rec"]["depth"] * scale, "bore")
+    if r.get("bore"):
+        rw = r["bore"] * scale / 2
+        sk.rect(cx - rw, top, 2 * rw, total * scale, "bore")
     sk.cl(cx, top - 10, top + total * scale + 10)
     y = 0.0
     for s in part:

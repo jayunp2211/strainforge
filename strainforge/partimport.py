@@ -135,22 +135,25 @@ def profile_from_pieces(pieces, notes, hexes=()):
     flipped = q4 > q1 + 1e-6
     if flipped:
         merged = [[-p[1], -p[0], p[3], p[2]] for p in reversed(merged)]
-        hexes = [(-b, -a, af) for a, b, af in hexes]
+        hexes = [(-h[1], -h[0]) + tuple(h[2:]) for h in hexes]
         notes.append("Turned the part so the head is on top.")
     segs = []
     for za, zb, da, db in merged:
         s = {"d": round(da, 3), "l": round(zb - za, 3), "hex": False}
         mid = (za + zb) / 2
-        hx = next((af for a, b, af in hexes if a - tol <= mid <= b + tol), None)
+        hx = next((h for h in hexes if h[0] - tol <= mid <= h[1] + tol), None)
         if hx and abs(da - db) < dtol:
-            s = {"d": round(hx, 2), "l": round(zb - za, 3), "hex": True}
+            s = {"d": round(hx[2], 2), "l": round(zb - za, 3), "hex": True}
+            if len(hx) > 3 and hx[3] != 6:
+                s["sides"] = hx[3]
         elif abs(da - db) >= dtol:
             s["d2"] = round(db, 3)
         segs.append(s)
     # Join neighbouring hex pieces.
     joined = []
     for s in segs:
-        if joined and s["hex"] and joined[-1]["hex"] and abs(joined[-1]["d"] - s["d"]) < 1e-3:
+        if joined and s["hex"] and joined[-1]["hex"] and abs(joined[-1]["d"] - s["d"]) < 1e-3 and \
+                joined[-1].get("sides", 6) == s.get("sides", 6):
             joined[-1]["l"] = round(joined[-1]["l"] + s["l"], 3)
             continue
         joined.append(s)
@@ -650,16 +653,35 @@ def _read_step(text: str) -> dict:
             q = perp(tuple(a[k] - origin[k] for k in range(3)))
             ang = math.degrees(math.atan2(_dot(q, bv), _dot(q, bu)))
             key = (round(min(za, zb), 3), round(max(za, zb), 3), round(ra, 3))
-            angles.setdefault(key, set()).add(round(ang % 60.0, 1) % 60.0)
-            angles.setdefault(key + ("n",), set()).add(round(ang, 0))
+            angles.setdefault(key, set()).add(round(ang % 360.0, 0))
     hexes = []
     for key, angs in angles.items():
-        if len(key) == 4:
-            continue
-        n = len(angles.get(key + ("n",), ()))
-        if n == 6 and len(angs) <= 2:
-            hexes.append((key[0], key[1], 2 * key[2] * math.cos(math.radians(30))))
+        n = len(angs)
+        if n in (4, 6, 8, 12):
+            # Corners of a regular polygon: n axial edges evenly spread around the axis.
+            a = sorted(angs)
+            gaps = [((a[(k + 1) % n] - a[k]) % 360.0) for k in range(n)]
+            if all(abs(gp - 360.0 / n) < 1.5 for gp in gaps):
+                hexes.append((key[0], key[1], 2 * key[2] * math.cos(math.pi / n), n))
     pieces = [((za * 1.0, ra), (zb, rb)) for (za, ra), (zb, rb) in pieces]
+    # A hole through the part (a nut): a round face on the axis, smaller than the outside, running most of the length.
+    zall = [z for p in pieces for z, _ in p]
+    span = (max(zall) - min(zall)) if zall else 0.0
+    bore = None
+    by_r = {}
+    for c_loc, c_ax, r, v1, v2 in circles:
+        if abs(abs(_dot(c_ax, axis_dir)) - 1) < 1e-4 and on_axis(c_loc):
+            by_r.setdefault(round(r, 3), []).append(_dot(c_loc, axis_dir))
+    def env(z):
+        return max((max(ra, rb) for (za, ra), (zb, rb) in pieces if min(za, zb) - 1e-6 <= z <= max(za, zb) + 1e-6
+                    and abs(za - zb) > 1e-9), default=0.0)
+
+    for (za, ra), (zb, rb) in pieces:
+        if abs(ra - rb) < 1e-6 and abs(za - zb) > 0.5 * span and ra > 0.2:
+            zs = [min(za, zb) + abs(zb - za) * (k + 0.5) / 10 for k in range(10)]
+            # Inside the part: something larger surrounds it all along its length.
+            if all(env(z) > 1.15 * ra for z in zs) and (bore is None or ra < bore / 2):
+                bore = 2 * ra
     notes = []
     if unit_note:
         notes.append(unit_note)
@@ -668,10 +690,16 @@ def _read_step(text: str) -> dict:
         segs = [dict(s, d=round(s["d"] * scale, 3), l=round(s["l"] * scale, 3),
                      **({"d2": round(s["d2"] * scale, 3)} if "d2" in s else {})) for s in segs]
         total *= scale
+    poly = [s for s in segs if s["hex"]]
     notes.append(f"Read the 3D model around its axis: {len(segs)} segments, length {g(total, 2)} mm"
-                 + (", hex found." if any(s['hex'] for s in segs) else "."))
-    notes.append("A recess isn't read from the model: enter it in the later questions.")
-    return {"profile": format_profile(segs), "notes": notes}
+                 + (f", {poly[0].get('sides', 6)}-sided flats AF {g(poly[0]['d'], 2)} mm" if poly else "")
+                 + (f", hole Ø{g(bore * scale, 2)} mm through it" if bore else "") + ".")
+    if not bore:
+        notes.append("A recess isn't read from the model: enter it in the later questions.")
+    out = {"profile": format_profile(segs), "notes": notes}
+    if bore:
+        out["bore"] = round(bore * scale, 3)
+    return out
 
 
 def _dot(a, b):

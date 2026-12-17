@@ -32,7 +32,7 @@ LIMITS = {
     "phi_trap": 1.2,   # trapped (closed) forward extrusion in one station
     "xi_max": 75.0,    # free surface expansion of an upset head, %, cracking limit
 }
-SEG_RE = re.compile(r"^(\d+(?:\.\d+)?)(h?)(?:>(\d+(?:\.\d+)?))?x(\d+(?:\.\d+)?)$")
+SEG_RE = re.compile(r"^(\d+(?:\.\d+)?)(h|p\d{1,2})?(?:>(\d+(?:\.\d+)?))?x(\d+(?:\.\d+)?)$")
 STD_STEP = 5.0  # tool diameters rounded up to the next 5 mm
 
 
@@ -43,10 +43,14 @@ def parse_profile(text) -> list[dict]:
         m = SEG_RE.match(tok)
         if not m:
             raise ValueError(f"Can't read the segment “{tok[:20]}”. Use Ø×length, e.g. 10x40, 13hx7 or 10>8x2")
-        d, hexa, d2, length = float(m.group(1)), bool(m.group(2)), m.group(3), float(m.group(4))
-        if d <= 0 or length <= 0 or d > 500 or length > 2000:
+        d, kind, d2, length = float(m.group(1)), m.group(2) or "", m.group(3), float(m.group(4))
+        hexa = bool(kind)
+        sides = 6 if kind == "h" else int(kind[1:]) if kind else 0
+        if d <= 0 or length <= 0 or d > 500 or length > 2000 or (hexa and not 3 <= sides <= 24):
             raise ValueError(f"The segment “{tok[:20]}” is out of range")
         seg = {"d": d, "l": length, "hex": hexa}
+        if hexa and sides != 6:
+            seg["sides"] = sides
         if d2 is not None and not hexa and abs(float(d2) - d) > 1e-9:
             if float(d2) < 0:
                 raise ValueError("A cone end can't be negative")
@@ -65,20 +69,34 @@ def g(v, d=3) -> str:
 def format_profile(segs) -> str:
     out = []
     for s in segs:
-        t = g(s["d"]) + ("h" if s.get("hex") else "")
+        n = s.get("sides", 6)
+        t = g(s["d"]) + (("h" if n == 6 else f"p{n}") if s.get("hex") else "")
         if s.get("d2") is not None:
             t += ">" + g(s["d2"])
         out.append(t + "x" + g(s["l"]))
     return " ".join(out)
 
 
-def area(d, hexa=False) -> float:
-    return COS30 * d * d if hexa else math.pi * d * d / 4
+def area(d, hexa=False, sides=6) -> float:
+    """Cross-section: round Ø d, or a regular polygon (hex by default) d across flats."""
+    if not hexa:
+        return math.pi * d * d / 4
+    return sides * d * d / 4 * math.tan(math.pi / sides)
+
+
+def corners(s) -> float:
+    """Across-corners size of a polygon segment."""
+    return s["d"] / math.cos(math.pi / s.get("sides", 6))
+
+
+def shape_name(s) -> str:
+    n = s.get("sides", 6)
+    return {6: "Hex", 4: "Square", 8: "8-sided", 12: "12-point"}.get(n, f"{n}-sided")
 
 
 def seg_volume(s) -> float:
     if s.get("hex"):
-        return area(s["d"], True) * s["l"]
+        return area(s["d"], True, s.get("sides", 6)) * s["l"]
     a, b = s["d"], s.get("d2", s["d"])
     return math.pi * s["l"] * (a * a + a * b + b * b) / 12
 
@@ -86,7 +104,7 @@ def seg_volume(s) -> float:
 def seg_dmax(s) -> float:
     """Largest diameter seen from the side (across corners for a hex)."""
     if s.get("hex"):
-        return s["d"] / COS30
+        return corners(s)
     return max(s["d"], s.get("d2", s["d"]))
 
 
@@ -173,7 +191,15 @@ OP_NAMES = {
     "trim": "Trim the hex",
     "trim2": "Finish trim the hex (shave)",
     "idle": "Not used (transfer only)",
+    # nuts and other pierced parts
+    "nsquare": "Square and chamfer the blank",
+    "nupset": "Upset and preform both faces",
+    "nform": "Form the flats and back extrude both sides",
+    "nform2": "Form further (second extrusion)",
+    "nfinish": "Finish form to size",
+    "pierce": "Pierce the web",
 }
+NUT_OPS = {"nsquare", "nupset", "nform", "nform2", "nfinish", "pierce"}
 
 
 def op_label(op: str) -> str:
@@ -254,8 +280,8 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     if trim:
         for s in round_head:
             if s.get("hex"):
-                D_round = s["d"] / COS30 * 1.02
-                scrap += (area(D_round) - area(s["d"], True)) * s["l"]
+                D_round = corners(s) * 1.02
+                scrap += (area(D_round) - area(s["d"], True, s.get("sides", 6))) * s["l"]
                 s.update(d=D_round, hex=False)
     V_head = sum(seg_volume(s) for s in head) - (rec["V"] if rec else 0.0) + scrap
     V_blank = V_part - (rec["V"] if rec else 0.0) + scrap
@@ -263,7 +289,7 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     h_stock = V_head / A0 if head else 0.0
     s0 = h_stock / d0 if head else 0.0
     D_head = max((seg_dmax(s) for s in round_head), default=d0)
-    A_head = max((area(s["d"], s.get("hex")) if not s.get("d2") else area(max(s["d"], s["d2"])) for s in round_head), default=A0)
+    A_head = max((area(s["d"], s.get("hex"), s.get("sides", 6)) if not s.get("d2") else area(max(s["d"], s["d2"])) for s in round_head), default=A0)
     H_head = V_head / A_head if head else 0.0  # equivalent cylinder height of the head
     # ---- extrusion of the shank
     ext = [s for s in shank if seg_dmin(s) < d0 * 0.98]
@@ -332,7 +358,10 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     if extra > 0 and square in ("auto", "yes"):
         layout.insert(0, "square")
         extra -= 1
-    if extra > 0 and head and n_up >= 1 and "head" in "".join(layout):
+    # An extra preform blow only earns its station when the head gathers a long stock into a wide head;
+    # a short stock is headed in one blow and a pointless preform only adds tooling (DFM).
+    spread = D_head / d0 if d0 else 0
+    if extra > 0 and head and n_up >= 1 and "head" in "".join(layout) and s0 > 0.75 * L["s_free"] and spread > 1.6:
         hi = next(i for i, o in enumerate(layout) if "head" in o.split("+"))
         layout.insert(hi, "preform")
         extra -= 1
@@ -461,7 +490,11 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 st["details"] += [("Stock entering: length / Ø", st["s"], ""), ("Preform mean Ø D", D, "mm"),
                                   ("Preform height H", H, "mm"), ("φ = ln(h0/h1)", r["phi"], ""), ("kf1", r["kf1"], "N/mm²"),
                                   ("Upsetting load", r["F"], "kN")]
-                cur["head"] = [("cone", D, H)]
+                # Cone only where the stock is long enough to need guiding; a short gather is a plain cylinder.
+                cone = st["s"] > L["s_free"] and 1.12 * D < D_head
+                cur["head"] = [("cone" if cone else "cyl", D, H)]
+                if not cone:
+                    st["name"] = "Pre-upset the head (cylinder)"
                 stock_d, stock_h = D, H
                 phi_head += r["phi"]
             elif part_op == "head":
@@ -498,19 +531,19 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
             elif part_op == "trim":
                 hs = [s for s in head if s.get("hex")]
                 for s in hs:
-                    r = trim_load(m, s["d"] / COS30 * 1.02, s["d"], s["l"])
-                    st["calc"].append({"label": "Trimming", "p": 10, "s": 15, "cells": {"C45": phi_head, "C49": s["d"] / COS30 * 1.02,
+                    r = trim_load(m, corners(s) * 1.02, s["d"], s["l"])
+                    st["calc"].append({"label": "Trimming", "p": 10, "s": 15, "cells": {"C45": phi_head, "C49": corners(s) * 1.02,
                                        "C50": s["l"], "C51": s["d"]}})
                     st["F"] += r["F"]
                     st["W"] += r["W"]
-                    st["details"] += [(f"Trim hex AF {g(s['d'], 2)} from Ø{g(s['d'] / COS30 * 1.02, 2)}", None, ""),
+                    st["details"] += [(f"Trim hex AF {g(s['d'], 2)} from Ø{g(corners(s) * 1.02, 2)}", None, ""),
                                       ("Trimming load", r["F"], "kN")]
                 cur["head"] = [("seg", dict(s)) for s in head]
                 st["D"] = max((s["d"] for s in hs), default=None)
             elif part_op == "trim2":
                 hs = [s for s in head if s.get("hex")]
                 for s in hs:
-                    r = trim_load(m, s["d"] / COS30 * 1.02, s["d"], s["l"])
+                    r = trim_load(m, corners(s) * 1.02, s["d"], s["l"])
                     st["F"] += 0.3 * r["F"]
                     st["W"] += 0.3 * r["W"]
                     st["details"] += [(f"Finish trim (shave) hex AF {g(s['d'], 2)}", None, ""),
@@ -537,15 +570,170 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     return out
 
 
+# ------------------------------------------------------------------ nuts and other pierced parts
+NUT_LAYOUTS = {
+    3: ["nupset", "nform+nfinish", "pierce"],
+    4: ["nupset", "nform", "nfinish", "pierce"],
+    5: ["nsquare", "nupset", "nform", "nfinish", "pierce"],
+    6: ["nsquare", "nupset", "nform", "nform2", "nfinish", "pierce"],
+}
+
+
+def generate_nut(part: list[dict], *, mat: Mat, bore: float, d0=None, stations=5, mu=0.1, limits=None,
+                 template=None) -> dict:
+    """A nut-type part: upset a short blank, form the flats while back-extruding a recess from each face,
+    then pierce the web left between them. Same output shape as generate()."""
+    L = dict(LIMITS, **(limits or {}))
+    out = {"notes": [], "checks": [], "warnings": [], "impossible": [], "nut": True, "bore": bore}
+    m = mat
+    H_part = sum(s["l"] for s in part)
+    V_outer = sum(seg_volume(s) for s in part)
+    a_bore = area(bore)
+    V_part = V_outer - a_bore * H_part
+    poly = max((s for s in part if s.get("hex")), key=lambda s: s["l"], default=None)
+    body = poly or max(part, key=lambda s: s["l"])
+    D_corner = max(seg_dmax(s) for s in part)
+    A_body = area(body["d"], bool(poly), body.get("sides", 6)) if poly else area(seg_dmax(body))
+    if V_part <= 0 or bore >= 0.9 * (body["d"] if poly else seg_dmin(body)):
+        out["impossible"].append("The hole is as large as the part: check the hole Ø and the outside sizes")
+        V_part = max(V_part, V_outer * 0.2)
+    # The web left for piercing and the slug that comes out of it.
+    t_web = max(0.3 * bore, 1.2)
+    V_slug = a_bore * t_web
+    V_blank = V_part + V_slug
+    # Wire: a blank about 1.1 × as long as it is thick, unless the engineer runs a wire already.
+    d0_auto = math.ceil((4 * V_blank / (math.pi * 1.1)) ** (1 / 3) * 20) / 20
+    d0 = d0 or d0_auto
+    A0 = area(d0)
+    h0 = V_blank / A0
+    s0 = h0 / d0
+    # Recesses pressed in from each face: the punch nose is the hole size, the back pin a little larger.
+    d_ind = 1.25 * bore
+    # ---- layout
+    n_min = 3
+    if stations < n_min:
+        out["impossible"].append(f"A pierced part needs at least {n_min} stations (upset, form, pierce); only {stations} given")
+    use = min(max(stations, n_min), 6)
+    layout = list(NUT_LAYOUTS[use])
+    if template and all(p in NUT_OPS for o in template["layout"] for p in o.split("+")):
+        layout, stations = list(template["layout"]), len(template["layout"])
+        out["tpl_used"] = True
+    spare = stations - len(layout)
+    if spare > 0:
+        out["notes"].append(f"This part needs {len(layout)} stations; the other {spare} are left empty.")
+        layout += ["idle"] * spare
+    # ---- shapes and loads station by station
+    # Upset just under the flats so the form station fills the corners in a closed die (no flash, no fins).
+    D_pre = min(D_corner, 0.94 * body["d"]) if poly else 0.97 * D_corner
+    a_ind = area(d_ind)
+    H_pre = V_blank / (area(D_pre) - 2 * 0.12 * a_ind)  # shallow centring recess 0.12·H on each face
+    phi = m.phi0
+    st_list, peak = [], 0.0
+    final = [dict(x) for x in part]
+    for n, op in enumerate(layout, start=1):
+        st = {"n": n, "op": op, "name": op_label(op), "F": 0.0, "W": 0.0, "phi": None, "s": None, "D": None, "H": None,
+              "details": [], "tools": [], "recess": False, "calc": [], "hole": None}
+        shape = {"head": [], "shank": [], "recess": None}
+        for part_op in op.split("+"):
+            if part_op == "nsquare":
+                D = d0 * 1.02
+                H = V_blank / area(D)
+                F = 1.3 * area(D) * m.kf(phi + 0.05) / 1000
+                st.update(F=st["F"] + F, W=st["W"] + F * 0.3 / 1000, D=D, H=H, s=h0 / d0)
+                st["details"] += [("Squaring and chamfer load (≈ 1.3·A·kf)", F, "kN")]
+                shape["shank"] = [{"d": D, "l": H}]
+                phi += 0.05
+                cur_d, cur_h = D, H
+            elif part_op == "nupset":
+                d_in, h_in = (d0, h0) if n == 1 or "nsquare" not in layout else (d0 * 1.02, V_blank / area(d0 * 1.02))
+                r = upset_load(m, V_blank, d_in, h_in, D_pre, H_pre, phi, mu)
+                xi = (1 - (d_in / D_pre) ** 2) * 100
+                st.update(F=st["F"] + r["F"], W=st["W"] + r["W"], phi=r["phi"], D=D_pre, H=H_pre, s=h_in / d_in, xi=xi)
+                st["details"] += [("Stock entering: length / Ø", h_in / d_in, ""), ("Upset Ø (to the corners)", D_pre, "mm"),
+                                  ("Height with the centring recesses", H_pre, "mm"), ("φ = ln(h0/h1)", r["phi"], ""),
+                                  ("kf1", r["kf1"], "N/mm²"), ("Upsetting load", r["F"], "kN")]
+                st["calc"].append({"label": "Upsetting", "p": 3, "s": 2, "cells": {"C45": phi, "C48": mu, "C49": d_in,
+                                   "C50": D_pre, "C51": H_pre, "C52": h_in}})
+                dep = 0.12 * H_pre
+                st["hole"] = {"d": d_ind, "top": dep, "bot": dep}
+                shape["shank"] = [{"d": D_pre, "l": H_pre}]
+                phi += r["phi"]
+                out["xi"] = xi
+            elif part_op in ("nform", "nform2", "nfinish"):
+                web = {"nform": 1.8, "nform2": 1.35, "nfinish": 1.0}[part_op] * t_web
+                if "nfinish" in op and part_op != "nfinish":
+                    continue  # combined station: the finish step carries it
+                excess = a_bore * (web - t_web)
+                H = H_part + excess / A_body
+                depth = H - web
+                top = depth * 0.55
+                d_pn = bore if part_op == "nfinish" else bore * 1.03
+                phi_b = math.log(A_body / max(A_body - area(d_pn), 1e-6))
+                kf1 = m.kf(phi + phi_b)
+                factor = 1.4 if part_op == "nfinish" else 1.3
+                Deq = math.sqrt(4 * A_body / math.pi)
+                F = kf1 * A_body * (1 + mu / 3 * Deq / H) * factor / 1000
+                W = F * max(H_pre - H, 0.15 * H) * 0.6 / 1000
+                st.update(F=st["F"] + F, W=st["W"] + W, phi=phi_b, D=D_corner, H=H)
+                st["details"] += [(f"{'Finish' if part_op == 'nfinish' else 'Form'}: flats AF {g(body['d'], 2)}"
+                                   if poly else "Form the outside", None, ""),
+                                  ("Web left for piercing", web, "mm"), ("Recess depth, both faces", depth, "mm"),
+                                  ("φ of the recesses = ln(A / (A − a))", phi_b, ""), ("kf1", kf1, "N/mm²"),
+                                  ("Closed die factor", factor, ""), ("Forming load", F, "kN")]
+                st["calc"].append({"label": "Back extrusion", "p": 8, "s": 13, "cells": {"C45": phi, "C48": 1, "C49": d_pn,
+                                   "C50": Deq, "C52": H, "C53": web, "C54": top}})
+                st["hole"] = {"d": d_pn, "top": top, "bot": depth - top}
+                k = H / H_part
+                shape["shank"] = [dict(x, l=x["l"] * k) for x in final]
+                phi += phi_b if part_op != "nform2" else 0.15
+            elif part_op == "pierce":
+                kf1 = m.kf(phi)
+                F = 0.8 * kf1 * math.pi * bore * t_web / 1000
+                st.update(F=st["F"] + F, W=st["W"] + F * t_web * 0.5 / 1000, D=bore, H=t_web)
+                st["details"] += [(f"Pierce Ø{g(bore, 2)} through the {g(t_web, 2)} mm web", None, ""),
+                                  ("Shear strength ≈ 0.8·kf", 0.8 * kf1, "N/mm²"), ("Piercing load", F, "kN")]
+                st["calc"].append({"label": "Piercing", "p": 9, "s": 14, "cells": {"C45": phi, "C49": bore, "C50": t_web}})
+                shape["shank"] = [dict(x) for x in final]
+                shape["through"] = bore
+        if op == "idle":
+            shape = dict(st_list[-1]["shape"]) if st_list else {"head": [], "shank": [{"d": d0, "l": h0}], "recess": None}
+        shape["hole"] = st["hole"]
+        st["shape"] = shape
+        peak = max(peak, st["F"])
+        st_list.append(st)
+    # ---- what can't be done
+    if s0 > L["s_free"] + 1e-9:
+        out["impossible"].append(f"The blank is {g(s0, 2)} × its Ø long and would buckle in the first upset (limit "
+                                 f"{g(L['s_free'], 2)}): use a larger wire")
+    if d0 >= D_pre * 0.98:
+        out["impossible"].append(f"The wire Ø{g(d0, 2)} is as large as the part ({g(D_pre, 2)} over the corners): "
+                                 "use a smaller wire")
+    if out.get("xi", 0) > L["xi_max"] + 1e-9:
+        out["checks"].append({"state": "warn", "title": "Upset edge", "desc": "Free surface expansion of the upset (edge cracking).",
+                              "value": f"{out['xi']:.0f} %", "limit": f"≤ {L['xi_max']:.0f} %"})
+    out["checks"].append({"state": "ok" if s0 <= L["s_free"] + 1e-9 else "bad", "title": "Blank length / Ø",
+                          "desc": "The blank is upset free in the first blow: too long buckles.",
+                          "value": f"{g(s0, 2)}", "limit": f"≤ {g(L['s_free'], 2)}"})
+    out.update(V_part=V_part, V_blank=V_blank, V_head=V_blank, scrap=V_slug, d0=d0, d0_auto=d0_auto, L0=h0, h_stock=h0,
+               s0=s0, n_up=1, n_ext=0, ext_mode=None, phi_ext=0.0, d_ext=d0, D_head=D_corner, H_head=H_part,
+               head=[], shank=part, rec=None, trim=False, has_hex=bool(poly), layout=layout, n_min=n_min,
+               n_min_strict=n_min, stations=st_list, peak=peak, tpl_used=out.get("tpl_used", False), pre_t=[],
+               phi_head=phi - m.phi0, L=L, t_web=t_web, slug=V_slug)
+    tools_for(out, template)
+    return out
+
+
 # ------------------------------------------------------------------ tooling
 PERISHABLE = {"cutoff_quill": True, "cutoff_knife": True, "die_insert": True, "punch_insert": True, "recess_pin": True,
-              "trim_die": True, "trim_punch": True, "die_case": False, "die_backup": False, "kickout_pin": False,
+              "trim_die": True, "trim_punch": True, "back_pin": True, "pierce_punch": True, "pierce_die": True,
+              "die_case": False, "die_backup": False, "kickout_pin": False,
               "punch_case": False, "punch_backup": False, "trim_holder": False}
 ROLE_NAMES = {"cutoff_quill": "Cut-off quill", "cutoff_knife": "Cut-off knife", "die_insert": "Die insert",
               "die_case": "Die case", "die_backup": "Die backup and spacer", "kickout_pin": "Kickout pin",
               "punch_insert": "Punch insert", "punch_case": "Punch case (holder)", "punch_backup": "Punch backup and spacer",
               "recess_pin": "Recess pin", "trim_die": "Trim die", "trim_punch": "Trim punch (stripper)",
-              "trim_holder": "Trim die holder"}
+              "trim_holder": "Trim die holder", "back_pin": "Kickout pin (forms the back recess)",
+              "pierce_punch": "Pierce punch", "pierce_die": "Pierce die (slug ejector bush)"}
 
 
 def tools_for(res: dict, template: dict | None):
@@ -582,12 +770,15 @@ def tools_for(res: dict, template: dict | None):
         if ops == ["idle"]:
             continue
         shape = st["shape"]
+        if ops[0] in NUT_OPS:
+            _nut_tools(res, st, add, tools, tpl, template)
+            continue
         shank_end = shape["shank"][-1] if shape["shank"] else {"d": d0}
         d_end = seg_dmin(shank_end) if shape["shank"] else d0
         D_form = d0  # the punch works on the head end: its face covers the widest part formed there
         for h in shape["head"]:
             if h[0] == "seg":
-                D_form = max(D_form, seg_dmax(h[1]) if not h[1].get("hex") else h[1]["d"] / COS30)
+                D_form = max(D_form, seg_dmax(h[1]))
             else:
                 D_form = max(D_form, h[1] * (1.12 if h[0] == "cone" else 1.0))
         if "trim" in ops or "trim2" in ops:
@@ -633,6 +824,50 @@ def tools_for(res: dict, template: dict | None):
             add(n, "recess_pin", f"{'Hex AF' if rec['kind'] == 'hex' else 'Ø'} {g(rec['d'], 2)} × {g(rec['depth'], 2)} mm", rp,
                 lambda o: (abs(o.get("d", -1) - rp["d"]) <= 0.02 and abs(o.get("depth", -1) - rp["depth"]) <= 0.05, o))
     res["tools"] = tools
+
+
+def _nut_tools(res, st, add, tools, tpl, template):
+    n, ops = st["n"], st["op"].split("+")
+    segs = st["shape"]["shank"]
+    poly = [x for x in segs if x.get("hex")]
+    D = max(seg_dmax(x) for x in segs)
+    bore_txt = (f"{shape_name(poly[0])} AF {g(poly[0]['d'], 2)}" if poly and ops[0] not in ("nsquare", "nupset")
+                else f"Bore Ø{g(D, 2)}")
+    od_min = ceil_std(max(2.2 * D, D + 20))
+    kept = add(n, "die_case", f"For insert Ø{g(od_min)} mm", {"od": od_min},
+               lambda o: (o.get("od", 0) >= od_min, {"od": o.get("od", od_min)}))
+    ins = {"bore": round(D, 2), "od": kept["od"]}
+    tools.insert(len(tools) - 1, {"station": n, "role": "die_insert", "name": ROLE_NAMES["die_insert"],
+                                  "size": f"{bore_txt}, OD Ø{g(ins['od'])} mm", "dims": ins,
+                                  "perishable": True, "status": _same_status(tpl.get((n, "die_insert")), ins, template)})
+    case_reused = tools[-1]["status"] == "reuse"
+    add(n, "die_backup", "Backup plate and spacer set", {"od": ins["od"]}, lambda o: (case_reused, o))
+    hole = st.get("hole")
+    if ops[0] == "pierce":
+        pp = {"d": round(res["bore"], 2)}
+        add(n, "pierce_punch", f"Ø{g(pp['d'], 2)} mm", pp, lambda o: (abs(o.get("d", -1) - pp["d"]) <= 0.02, o))
+        pd = {"d": round(res["bore"] + 0.1, 2)}
+        add(n, "pierce_die", f"Bore Ø{g(pd['d'], 2)} mm", pd, lambda o: (abs(o.get("d", -1) - pd["d"]) <= 0.02, o))
+    elif hole:
+        bp = {"d": round(hole["d"], 2), "depth": round(hole["bot"], 2)}
+        add(n, "back_pin", f"Nose Ø{g(bp['d'], 2)} × {g(bp['depth'], 2)} mm", bp,
+            lambda o: (abs(o.get("d", -1) - bp["d"]) <= 0.02 and abs(o.get("depth", -1) - bp["depth"]) <= 0.05, o))
+    else:
+        kp = floor_half(0.6 * D)
+        add(n, "kickout_pin", f"Ø{g(kp)} mm", {"d": kp},
+            lambda o: (0.45 * D <= o.get("d", 0) <= 0.8 * D, {"d": o.get("d", kp)}))
+    face = hole["d"] if hole else D
+    p_od = ceil_std(max(1.3 * D + 4, 2.0 * face))
+    pc = add(n, "punch_case", f"For punch Ø{g(p_od)} mm", {"od": p_od},
+             lambda o: (o.get("od", 0) >= p_od, {"od": o.get("od", p_od)}))
+    pi = {"face": round(face, 2), "od": pc["od"]}
+    label = (f"Nose Ø{g(hole['d'], 2)} × {g(hole['top'], 2)} mm" if hole else f"Face Ø{g(D, 2)}") + f", OD Ø{g(pi['od'])} mm"
+    if ops[0] != "pierce":
+        tools.insert(len(tools) - 1, {"station": n, "role": "punch_insert", "name": ROLE_NAMES["punch_insert"], "size": label,
+                                      "dims": pi, "perishable": True,
+                                      "status": _same_status(tpl.get((n, "punch_insert")), pi, template)})
+    pcase_reused = tools[-1]["status"] == "reuse" or ops[0] == "pierce"
+    add(n, "punch_backup", "Backup plate and spacer set", {"od": pi["od"]}, lambda o: (pcase_reused, o))
 
 
 def _same_status(old, cur, template):

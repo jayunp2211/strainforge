@@ -4,7 +4,10 @@
 'use strict';
 const U = window.SFUnits;
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const SEG = /^(\d+(?:\.\d+)?)(h?)(?:>(\d+(?:\.\d+)?))?x(\d+(?:\.\d+)?)$/;
+const SEG = /^(\d+(?:\.\d+)?)(h|p\d{1,2})?(?:>(\d+(?:\.\d+)?))?x(\d+(?:\.\d+)?)$/;
+// Flats: 'hex' rows carry their number of sides (6 = hex, 8 = octagon nut, 4 = square, 12).
+const POLYS = [[4, 'Square'], [6, 'Hex'], [8, '8-sided'], [12, '12-sided']];
+const corner = r => r.shape === 'hex' ? r.d / Math.cos(Math.PI / (r.sides || 6)) : r.d;
 const MAX_FILE = 3.2e6;
 let notes = [], err = '';
 
@@ -14,13 +17,13 @@ function parse(text) {
   for (const tok of String(text || '').replace(/,/g, '.').replace(/;/g, ' ').toLowerCase().split(/\s+/).filter(Boolean)) {
     const m = SEG.exec(tok);
     if (!m) continue;
-    rows.push({ shape: m[2] ? 'hex' : (m[3] !== undefined ? 'cone' : 'round'), d: +m[1], d2: m[3] !== undefined ? +m[3] : null, l: +m[4] });
+    rows.push({ shape: m[2] ? 'hex' : (m[3] !== undefined ? 'cone' : 'round'), sides: m[2] && m[2] !== 'h' ? +m[2].slice(1) : 6, d: +m[1], d2: m[3] !== undefined ? +m[3] : null, l: +m[4] });
   }
   return rows;
 }
 const num = v => +(+v).toFixed(4);
 function format(rows) {
-  return rows.filter(r => r.d > 0 && r.l > 0).map(r => num(r.d) + (r.shape === 'hex' ? 'h' : '')
+  return rows.filter(r => r.d > 0 && r.l > 0).map(r => num(r.d) + (r.shape === 'hex' ? ((r.sides || 6) === 6 ? 'h' : 'p' + r.sides) : '')
     + (r.shape === 'cone' && r.d2 !== null && r.d2 >= 0 ? '>' + num(r.d2) : '') + 'x' + num(r.l)).join(' ');
 }
 const imperial = () => U.unit('mm') !== 'mm';
@@ -36,12 +39,12 @@ const read = s => { const n = parseFloat(String(s).replace(',', '.')); return is
 function preview(rows) {
   if (!rows.length) return '';
   const L = rows.reduce((a, r) => a + r.l, 0) || 1;
-  const D = Math.max(...rows.map(r => Math.max(r.shape === 'hex' ? r.d * 1.1547 : r.d, r.d2 || 0))) || 1;
+  const D = Math.max(...rows.map(r => Math.max(corner(r), r.d2 || 0))) || 1;
   const W = 520, pad = 14, sx = (W - 2 * pad) / L, H0 = Math.min(150, Math.max(70, D * sx + 34));
   const sy = Math.min(sx, (H0 - 34) / D), cy = H0 / 2;
   let x = pad, shapes = '', marks = '';
   rows.forEach((r, n) => {
-    const w = r.l * sx, d1 = (r.shape === 'hex' ? r.d * 1.1547 : r.d) * sy, d2 = (r.shape === 'cone' && r.d2 !== null ? r.d2 : (r.shape === 'hex' ? r.d * 1.1547 : r.d)) * sy;
+    const w = r.l * sx, d1 = corner(r) * sy, d2 = (r.shape === 'cone' && r.d2 !== null ? r.d2 : corner(r)) * sy;
     shapes += `<path d="M${x.toFixed(1)} ${(cy - d1 / 2).toFixed(1)} L${(x + w).toFixed(1)} ${(cy - d2 / 2).toFixed(1)} L${(x + w).toFixed(1)} ${(cy + d2 / 2).toFixed(1)} L${x.toFixed(1)} ${(cy + d1 / 2).toFixed(1)} Z" class="${r.shape === 'hex' ? 'hx' : ''}"/>`;
     if (r.shape === 'hex') shapes += `<line x1="${x.toFixed(1)}" x2="${(x + w).toFixed(1)}" y1="${(cy - d1 / 4).toFixed(1)}" y2="${(cy - d1 / 4).toFixed(1)}" class="thin"/><line x1="${x.toFixed(1)}" x2="${(x + w).toFixed(1)}" y1="${(cy + d1 / 4).toFixed(1)}" y2="${(cy + d1 / 4).toFixed(1)}" class="thin"/>`;
     if (w > 9) marks += `<text x="${(x + w / 2).toFixed(1)}" y="${(cy - Math.max(d1, d2) / 2 - 5).toFixed(1)}">${n + 1}</text>`;
@@ -57,7 +60,7 @@ const profileKind = {
   render(i, val, id) {
     const rows = parse(val);
     const mm = esc(U.unit('mm'));
-    const shapeSel = (r, n) => `<select data-f="shape" aria-label="Segment ${n + 1} shape">${[['round', 'Round'], ['cone', 'Cone'], ['hex', 'Hex']].map(([v, t]) => `<option value="${v}"${r.shape === v ? ' selected' : ''}>${t}</option>`).join('')}</select>`;
+    const shapeSel = (r, n) => `<select data-f="shape" aria-label="Segment ${n + 1} shape">${[['round', 'Round'], ['cone', 'Cone']].concat(POLYS.map(([k, t]) => ['hex' + k, t])).map(([v, t]) => `<option value="${v}"${(r.shape === 'hex' ? 'hex' + (r.sides || 6) : r.shape) === v ? ' selected' : ''}>${t}</option>`).join('')}</select>`;
     const inp = (f, v, label) => `<input data-f="${f}" inputmode="decimal" value="${esc(show(v))}" aria-label="${label}">`;
     const body = rows.map((r, n) => `<li class="segrow" data-n="${n}">
         <span class="segn" aria-hidden="true">${n + 1}</span>
@@ -81,7 +84,7 @@ const profileKind = {
       ${rows.length ? `<ol class="seglist" aria-label="Segments from the head down">${body}</ol>` : `<p class="muted small">No segments yet. Upload a drawing or add the first segment (the head).</p>`}
       <details class="drawer" style="margin-top:8px"><summary>Type the segments as text</summary>
         <input class="tf" data-f="text" value="${esc(val || '')}" spellcheck="false" style="font-family:var(--f-mono);margin-top:6px" aria-label="Segments as text">
-        <p class="hint small muted" style="margin:6px 0 0">In mm from the head down: <code>13hx7</code> hex AF 13 × 7 long, <code>21x2.5</code> Ø21 × 2.5, <code>10&gt;8x2</code> cone Ø10 to Ø8 × 2.</p>
+        <p class="hint small muted" style="margin:6px 0 0">In mm from the head down: <code>13hx7</code> hex AF 13 × 7 long, <code>21x2.5</code> Ø21 × 2.5, <code>10&gt;8x2</code> cone Ø10 to Ø8 × 2, <code>27.8p8x9.7</code> 8-sided AF 27.8 × 9.7.</p>
       </details></div>`;
   },
   bind(field, spec, api) {
@@ -94,7 +97,7 @@ const profileKind = {
         const rows = rowsNow();
         const r = rows[n] || { shape: 'round', d: 0, d2: null, l: 0 };
         const f = el.dataset.f;
-        if (f === 'shape') { r.shape = el.value; if (r.shape === 'cone' && r.d2 === null) r.d2 = r.d; }
+        if (f === 'shape') { const v = el.value; r.shape = v.startsWith('hex') ? 'hex' : v; r.sides = v.startsWith('hex') ? +v.slice(3) : 6; if (r.shape === 'cone' && r.d2 === null) r.d2 = r.d; }
         else { const v = read(el.value); if (v === null || v <= 0) return; r[f] = v; }
         rows[n] = r;
         commit(rows, f === 'shape');
@@ -127,7 +130,7 @@ const profileKind = {
         if (!r.ok) throw new Error(out.error || 'Could not read the file');
         notes = [`${file.name}:`].concat(out.notes || []);
         window.__sfViews = out.views || [];
-        api.set({ [spec.key]: out.profile }, true);
+        api.set({ [spec.key]: out.profile, bore: out.bore || '' }, true);
       } catch (x) { err = x.message || 'Could not read the file'; api.rebuild(); }
       e.target.value = '';
     });

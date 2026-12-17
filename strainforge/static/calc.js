@@ -435,6 +435,26 @@ window.addEventListener('sf-units', drawUnits);
 
 // ---------------------------------------------------------------- start
 $('m3dGrid').textContent = U.system === 'imperial' ? 'Floor grid: ½ in squares.' : 'Floor grid: 10 mm squares.';
+// A link from another tool (e.g. a progression station) can fill the calculator:
+// ?p=<process>&s=<shape>&m=<material>[&mC=&mn=&mRm=]&C49=...
+(function fromLink() {
+  if (BOOT.saved) return;
+  const q = new URLSearchParams(location.search);
+  const p = parseInt(q.get('p'), 10);
+  if (!(p >= 1 && p <= PROCS.length)) return;
+  const s = parseInt(q.get('s'), 10);
+  state.p = p;
+  if (s) state.shape[p] = s;
+  const m = q.get('m');
+  if (m) {
+    const C = parseFloat(q.get('mC')), n = parseFloat(q.get('mn')), Rm = parseFloat(q.get('mRm'));
+    if (!matObj(m) && isFinite(C) && isFinite(n)) { MATS.push({ name: m.slice(0, 80), C, n, Rm: isFinite(Rm) ? Rm : null, custom: true }); MATS.sort((a, b) => a.name.localeCompare(b.name)); }
+    if (matObj(m)) state.mat = m;
+  }
+  const inp = {};
+  for (const [k, v] of q) if (/^C\d{2}$/.test(k)) { const x = parseFloat(v); inp[k] = isNaN(x) ? v.slice(0, 40) : x; }
+  state.inputs[key()] = inp; state.example[key()] = false;
+})();
 drawMatSelect();
 if (BOOT.saved && canSave) adopt(BOOT.saved, true);
 else { if (canSave) drawSaveState(); render(); }

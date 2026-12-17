@@ -56,7 +56,13 @@ def tool_page(request: Request, slug: str, calc: str | None = None):
                 switch_to = wsid
         else:
             db.count_view("tool:" + slug)
-        boot = {"tool": builtin.public_spec(bt), "saved": saved, "canSave": bool(s.signed_in and s.ws),
+        extra = {}
+        if bt.get("steps") and slug == "progression":
+            extra = {"canTemplate": can_report(s), "signedIn": s.signed_in,
+                     "templates": _templates(s) if (s.signed_in and s.ws) else [],
+                     "materials": [{"name": m["name"], "C": m["C"], "n": m["n"], "Rm": m.get("Rm"), "custom": bool(m.get("custom"))}
+                                   for m in (workspace_materials(s)[0] if s.signed_in else library())]}
+        boot = {"tool": builtin.public_spec(bt), "saved": saved, "canSave": bool(s.signed_in and s.ws), **extra,
                 "canReport": can_report(s),
                 "workspace": {"name": s.ws["name"], "kind": s.ws["kind"]} if s.ws else None,
                 "user": s.name if s.signed_in else "", "projects": projects_boot(s, request, saved)}
@@ -112,9 +118,7 @@ def _tool_row(bt, body: dict) -> dict:
     values = body.get("values")
     if not isinstance(values, dict):
         raise ValueError("send the inputs as values")
-    keys = {i["key"] for i in bt["inputs"]}
-    clean = {k: v for k, v in values.items() if k in keys and (v is None or isinstance(v, (int, float, str)))}
-    clean = {k: (v[:80] if isinstance(v, str) else v) for k, v in clean.items()}
+    clean = builtin.clean_values(bt, values)
     res = bt["calculate"](clean)
     row = {"title": str(body.get("title") or "").strip()[:120] or "Untitled " + bt["title"].lower(),
            "notes": str(body.get("notes") or "")[:4000], "tool": bt["slug"], "process": 0, "shape": 0,
@@ -164,3 +168,91 @@ async def tool_update(request: Request, slug: str, cid: str):
         return jresp({"error": "conflict", "current": db.get_calc(s.user_id, cid)}, 409)
     except ValueError as e:
         return jresp({"error": str(e)}, 400)
+
+
+# ------------------------------------------------------------------ progression: drawing import and templates
+MAX_DRAWING = 4_300_000  # base64 characters, about 3.2 MB of file (requests are capped at 4.5 MB on the host)
+
+
+def _templates(s) -> list[dict]:
+    try:
+        rows = db.templates(s.user_id, s.ws["id"])
+    except db.Denied:
+        return []
+    return [{"id": str(r["id"]), "name": r["name"], "part_type": r["part_type"], "recipe": r["recipe"],
+             "created_by": str(r["created_by"] or ""), "created_by_name": r["created_by_name"] or "",
+             "updated_at": r["updated_at"]} for r in rows]
+
+
+@router.post("/api/progression/import")
+async def progression_import(request: Request):
+    """Read the final part from a drawing: the page sends the file as base64 (DXF, STEP or CSV)."""
+    import base64
+    import binascii
+
+    from .. import progression
+    body = await read_json(request)
+    if not isinstance(body, dict):
+        return jresp({"error": "Send the drawing file"}, 400)
+    data = body.get("data")
+    if isinstance(data, str) and data:
+        if len(data) > MAX_DRAWING:
+            return jresp({"error": "The file is too large (up to about 3 MB). Keep only the part in it"}, 413)
+        try:
+            raw = base64.b64decode(data, validate=False)
+        except (binascii.Error, ValueError):
+            return jresp({"error": "The file didn't arrive in one piece. Try again"}, 400)
+    elif isinstance(body.get("text"), str) and body["text"].strip():
+        if len(body["text"]) > MAX_DRAWING:
+            return jresp({"error": "The file is too large (up to about 3 MB). Keep only the part in it"}, 413)
+        raw = body["text"].encode("utf-8")
+    else:
+        return jresp({"error": "Send the drawing file"}, 400)
+    try:
+        return jresp(progression.import_drawing(str(body.get("name") or "")[:200], raw))
+    except ValueError as e:
+        return jresp({"error": str(e)}, 400)
+    except Exception:  # noqa: BLE001 - a file we can't read is the engineer's problem to hear about, not a 500
+        return jresp({"error": "Couldn't read that file. Upload the side view as DXF, a STEP model or a CSV table"}, 400)
+
+
+@router.get("/api/progression/templates")
+def progression_templates(request: Request):
+    s = load_session(request)
+    if not s.signed_in or not s.ws:
+        return jresp({"templates": []})
+    return jresp({"templates": _templates(s)})
+
+
+@router.post("/api/progression/templates")
+async def progression_template_save(request: Request):
+    from .. import progression
+    s = load_session(request)
+    if not s.signed_in or not s.ws:
+        return jresp({"error": "Create a free account to save templates"}, 401)
+    if not can_report(s):
+        return jresp({"error": "Templates need an active plan"}, 403)
+    body = await read_json(request)
+    if not isinstance(body, dict):
+        return jresp({"error": "Nothing to save"}, 400)
+    recipe = progression.read_template(body.get("recipe"))
+    if not recipe:
+        return jresp({"error": "That progression can't be saved as a template"}, 400)
+    recipe.pop("id", None)
+    recipe["name"] = " ".join(str(body.get("name") or "").split())[:80]
+    if len(json.dumps(recipe)) > 20000:
+        return jresp({"error": "That template is too large"}, 400)
+    try:
+        db.save_template(s.user_id, s.ws["id"], recipe["name"], recipe.get("part_type", ""), recipe)
+    except ValueError as e:
+        return jresp({"error": str(e)}, 400)
+    return jresp({"templates": _templates(s)})
+
+
+@router.delete("/api/progression/templates/{tid}")
+def progression_template_delete(request: Request, tid: str):
+    s = load_session(request)
+    if not s.signed_in or not s.ws or not is_uuid(tid):
+        return jresp({"error": "Not found"}, 404)
+    db.delete_template(s.user_id, s.ws["id"], tid)
+    return jresp({"templates": _templates(s)})

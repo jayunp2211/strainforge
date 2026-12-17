@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from . import config
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SCHEMA = """
 create extension if not exists pgcrypto;
 create table if not exists users (
@@ -167,6 +167,19 @@ create table if not exists projects (
 create unique index if not exists projects_ws_name on projects (workspace_id, lower(name));
 alter table calculations add column if not exists project_id uuid references projects(id) on delete set null;
 create index if not exists calculations_project on calculations(project_id, updated_at desc);
+-- v6: progression templates (station layout + tool set of a part, reused for new sizes of the same type)
+create table if not exists progression_templates (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references workspaces(id) on delete cascade,
+  name text not null,
+  part_type text not null default '',
+  recipe jsonb not null,
+  created_by uuid references users(id) on delete set null,
+  updated_by uuid references users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create unique index if not exists progression_templates_name on progression_templates (workspace_id, lower(name));
 """
 
 SESSION_DAYS = 30
@@ -771,6 +784,43 @@ def move_calcs(uid, ws_id, ids, want):
 
 
 # ------------------------------------------------------------------ materials
+
+# ------------------------------------------------------------------ progression templates
+TEMPLATE_COLS = ("t.id, t.workspace_id, t.name, t.part_type, t.recipe, t.created_by, t.created_at, t.updated_at, "
+                 "coalesce(nullif(u.full_name,''), u.email) as created_by_name")
+
+
+def templates(uid, ws_id):
+    _need_member(uid, ws_id)
+    return q(f"select {TEMPLATE_COLS} from progression_templates t left join users u on u.id = t.created_by "
+             "where t.workspace_id = %s order by lower(t.part_type), lower(t.name)", (ws_id,))
+
+
+def save_template(uid, ws_id, name, part_type, recipe):
+    """Create a template, or replace the one with the same name in this workspace."""
+    _need_paid(_need_member(uid, ws_id))
+    name = " ".join(str(name or "").split())[:80]
+    if not name:
+        raise ValueError("Give the template a name.")
+    row = q1("insert into progression_templates(workspace_id, name, part_type, recipe, created_by, updated_by) "
+             "values (%s,%s,%s,%s,%s,%s) on conflict (workspace_id, lower(name)) do update set "
+             "part_type = excluded.part_type, recipe = excluded.recipe, updated_by = excluded.updated_by, updated_at = now() "
+             "returning id", (ws_id, name, str(part_type or "")[:40], Jsonb(recipe), uid, uid))
+    return q1(f"select {TEMPLATE_COLS} from progression_templates t left join users u on u.id = t.created_by "
+              "where t.id = %s", (row["id"],))
+
+
+def delete_template(uid, ws_id, tid):
+    """The person who made a template, or a workspace admin, can delete it."""
+    role = _need_member(uid, ws_id)
+    row = q1("select created_by from progression_templates where id = %s and workspace_id = %s", (tid, ws_id))
+    if not row:
+        return 0
+    if role["role"] != "admin" and str(row["created_by"]) != str(uid):
+        raise Denied("Only the person who saved this template or an admin can delete it.")
+    q("delete from progression_templates where id = %s", (tid,))
+    return 1
+
 
 def custom_materials(uid, ws_id):
     _need_member(uid, ws_id)

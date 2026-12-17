@@ -156,7 +156,7 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
 
     rows = []
     for g in bt["groups"]:
-        items = [i for i in bt["inputs"] if i["group"] == g["key"]]
+        items = [i for i in bt["inputs"] if i["group"] == g["key"] and i.get("kind") != "hidden"]
         if not items:
             continue
         rows.append({"group": g["title"]})
@@ -165,6 +165,12 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
             if i.get("kind") == "select":
                 opt = next((o for o in i["options"] if str(o["value"] if isinstance(o, dict) else o) == str(v)), None)
                 c = cell(opt["label"] if isinstance(opt, dict) else (opt if opt is not None else (v or "—")))
+            elif i.get("kind") in ("profile", "stationlist", "material"):
+                c = cell(str(v or ("last station" if i.get("kind") == "stationlist" else "—")))
+            elif i.get("kind") == "template":
+                from .progression import read_template
+                tp = read_template(v)
+                c = cell(tp["name"] if tp else "None (new layout)")
             elif i.get("kind") == "preset":
                 try:
                     c = cell(i["options"][int(v)]["label"])
@@ -173,7 +179,7 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
                 u = ""
             elif is_num(v):
                 c = _typed(v, U, u)
-            elif i.get("placeholder"):
+            elif i.get("placeholder") and i["placeholder"] != "optional":
                 a = auto.get(i["key"])
                 c = cell("auto " + fmt(U.out(a, u)), U.out(a, u), auto_decimals(U.out(a, u))) if is_num(a) else cell("auto")
             else:
@@ -208,16 +214,19 @@ def tool_model(bt: dict, values: dict, U: Units) -> dict:
     if vals:
         sections.append(section("Design values", ["Quantity", "Value", "Unit"], vals))
     for t in res.get("tables", []) or []:
-        cols = [c["label"] + (f" ({U.unit(c['unit'])})" if c.get("unit") else "") for c in t["columns"]]
+        keep = [n for n, c in enumerate(t["columns"]) if not c.get("links")]  # web links stay on the page
+        columns = [t["columns"][n] for n in keep]
+        cols = [c["label"] + (f" ({U.unit(c['unit'])})" if c.get("unit") else "") for c in columns]
         trows = []
-        for r in t["rows"]:
+        for r0 in t["rows"]:
+            r = [r0[n] for n in keep if n < len(r0)]
             out = []
             for n, v in enumerate(r):
-                col = t["columns"][n] if n < len(t["columns"]) else {}
+                col = columns[n] if n < len(columns) else {}
                 out.append(cell(v) if n == 0 or col.get("text") else qty(U, v, col.get("unit", ""), col.get("decimals")))
             trows.append(out)
         sec = section(t["title"], cols, trows, kind="wide")
-        sec["align"] = ["L" if n == 0 or c.get("text") else "R" for n, c in enumerate(t["columns"])]
+        sec["align"] = ["L" if n == 0 or c.get("text") else "R" for n, c in enumerate(columns)]
         sec["sub"] = t.get("sub", "")
         sec["foot"] = [U.text(f) for f in t.get("foot", []) or []]
         sections.append(sec)
@@ -327,10 +336,7 @@ def model_from_source(src: dict, U: Units) -> dict:
         values = src.get("values")
         if not isinstance(values, dict):
             raise ValueError("Send the inputs as values")
-        keys = {i["key"] for i in bt["inputs"]}
-        values = {k: (v[:80] if isinstance(v, str) else v) for k, v in values.items()
-                  if k in keys and (v is None or isinstance(v, (int, float, str)))}
-        return tool_model(bt, values, U)
+        return tool_model(bt, builtin.clean_values(bt, values), U)
     return calc_model(src.get("process", 6), src.get("shape", 11), str(src.get("material") or "CuZr")[:80],
                       src.get("inputs") if isinstance(src.get("inputs"), dict) else {}, src.get("custom"), U)
 

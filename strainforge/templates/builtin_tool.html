@@ -8,7 +8,7 @@
 {% set head_title = t.title %}{% set head_sub = t.summary %}
 {% include "_toolhead.html" %}
 
-<div class="bench">
+<div class="bench{% if t.steps %} wizbench{% endif %}">
   <div class="stack b-top">
     <div class="panel" id="savePanel">
       {% if s.signed_in and s.ws %}
@@ -33,7 +33,7 @@
     </div>
     <div class="panel">
       <div class="phead"><h2>Quick start</h2><span class="chip ex" id="exChip" hidden>Example values</span></div>
-      <p class="sub small" style="margin:0">Enter the dimensions from your drawing; the material values are already filled in. Results update as you type. The link in your address bar keeps your inputs, so you can bookmark or share it.</p>
+      <p class="sub small" style="margin:0">{% if t.quickstart %}{{ t.quickstart }}{% else %}Enter the dimensions from your drawing; the material values are already filled in. Results update as you type. The link in your address bar keeps your inputs, so you can bookmark or share it.{% endif %}</p>
     </div>
   </div>
   <div class="stack b-fig">
@@ -49,7 +49,7 @@
   </div>
   <div class="stack b-vars">
     <div class="panel">
-      <div class="phead"><h2>Variables</h2><span class="eyebrow" id="varCount"></span></div>
+      <div class="phead"><h2>{{ t.vars_title or "Variables" }}</h2><span class="eyebrow" id="varCount"></span></div>
       <form id="vars" autocomplete="off" onsubmit="return false"></form>
       <div class="row-actions">
         <button class="btn" type="button" id="btnExample">Load example values</button>
@@ -63,6 +63,7 @@
       <div class="kpis" id="kpis"></div>
       <div class="banner" id="banner" aria-live="polite"></div>
     </div>
+    {% if t.steps %}<div class="panel" id="tplPanel" hidden></div>{% endif %}
     <div class="panel">
       <div class="phead"><h2>Design values</h2></div>
       <div class="tblwrap"><table id="values"><tbody></tbody></table></div>
@@ -98,4 +99,4 @@
 <script type="application/json" id="boot">{{ boot|safe }}</script>
 <dialog class="figdlg" id="figDlg" aria-label="Enlarged drawing"><div class="figdlg-in" id="figDlgBody"></div><form method="dialog"><button class="btn" type="submit">Close</button></form></dialog>
 {% endblock %}
-{% block scripts %}<script src="/static/projects.js?v={{ config.ASSET_VERSION }}"></script><script src="/static/builtin.js?v={{ config.ASSET_VERSION }}"></script><script src="/static/report.js?v={{ config.ASSET_VERSION }}"></script>{% endblock %}
+{% block scripts %}{% if t.slug == "progression" %}<script src="/static/progression.js?v={{ config.ASSET_VERSION }}"></script>{% endif %}<script src="/static/projects.js?v={{ config.ASSET_VERSION }}"></script><script src="/static/builtin.js?v={{ config.ASSET_VERSION }}"></script><script src="/static/report.js?v={{ config.ASSET_VERSION }}"></script>{% endblock %}

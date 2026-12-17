@@ -59,7 +59,9 @@ def tool_page(request: Request, slug: str, calc: str | None = None):
         extra = {}
         if bt.get("steps") and slug == "progression":
             extra = {"canTemplate": can_report(s), "signedIn": s.signed_in,
-                     "templates": _templates(s) if (s.signed_in and s.ws) else []}
+                     "templates": _templates(s) if (s.signed_in and s.ws) else [],
+                     "materials": [{"name": m["name"], "C": m["C"], "n": m["n"], "Rm": m.get("Rm"), "custom": bool(m.get("custom"))}
+                                   for m in (workspace_materials(s)[0] if s.signed_in else library())]}
         boot = {"tool": builtin.public_spec(bt), "saved": saved, "canSave": bool(s.signed_in and s.ws), **extra,
                 "canReport": can_report(s),
                 "workspace": {"name": s.ws["name"], "kind": s.ws["kind"]} if s.ws else None,
@@ -169,7 +171,7 @@ async def tool_update(request: Request, slug: str, cid: str):
 
 
 # ------------------------------------------------------------------ progression: drawing import and templates
-MAX_DRAWING = 3_500_000  # characters of DXF text (requests are capped at 4.5 MB on the host)
+MAX_DRAWING = 4_300_000  # base64 characters, about 3.2 MB of file (requests are capped at 4.5 MB on the host)
 
 
 def _templates(s) -> list[dict]:
@@ -184,19 +186,34 @@ def _templates(s) -> list[dict]:
 
 @router.post("/api/progression/import")
 async def progression_import(request: Request):
-    """Read the final part from a drawing: the page sends the file's text (DXF or CSV)."""
+    """Read the final part from a drawing: the page sends the file as base64 (DXF, STEP or CSV)."""
+    import base64
+    import binascii
+
     from .. import progression
     body = await read_json(request)
-    text = body.get("text") if isinstance(body, dict) else None
-    if not isinstance(text, str) or not text.strip():
-        return jresp({"error": "Send the drawing as text (an ASCII DXF or a CSV)"}, 400)
-    if len(text) > MAX_DRAWING:
-        return jresp({"error": "The drawing is too large. Keep only the side view of the part (up to about 3 MB)"}, 413)
+    if not isinstance(body, dict):
+        return jresp({"error": "Send the drawing file"}, 400)
+    data = body.get("data")
+    if isinstance(data, str) and data:
+        if len(data) > MAX_DRAWING:
+            return jresp({"error": "The file is too large (up to about 3 MB). Keep only the part in it"}, 413)
+        try:
+            raw = base64.b64decode(data, validate=False)
+        except (binascii.Error, ValueError):
+            return jresp({"error": "The file didn't arrive in one piece. Try again"}, 400)
+    elif isinstance(body.get("text"), str) and body["text"].strip():
+        if len(body["text"]) > MAX_DRAWING:
+            return jresp({"error": "The file is too large (up to about 3 MB). Keep only the part in it"}, 413)
+        raw = body["text"].encode("utf-8")
+    else:
+        return jresp({"error": "Send the drawing file"}, 400)
     try:
-        return jresp(progression.import_drawing(str(body.get("name") or "")[:200], text))
-    except (ValueError, KeyError, IndexError, ZeroDivisionError) as e:
-        msg = str(e) if isinstance(e, ValueError) else "Couldn't read that drawing"
-        return jresp({"error": msg + ". Binary DXF, DWG and STEP files aren't supported yet: save the side view as an ASCII DXF."}, 400)
+        return jresp(progression.import_drawing(str(body.get("name") or "")[:200], raw))
+    except ValueError as e:
+        return jresp({"error": str(e)}, 400)
+    except Exception:  # noqa: BLE001 - a file we can't read is the engineer's problem to hear about, not a 500
+        return jresp({"error": "Couldn't read that file. Upload the side view as DXF, a STEP model or a CSV table"}, 400)
 
 
 @router.get("/api/progression/templates")

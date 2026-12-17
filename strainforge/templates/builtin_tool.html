@@ -8,7 +8,7 @@
 {% set head_title = t.title %}{% set head_sub = t.summary %}
 {% include "_toolhead.html" %}
 
-<div class="bench">
+<div class="bench{% if t.steps %} wizbench{% endif %}">
   <div class="stack b-top">
     <div class="panel" id="savePanel">
       {% if s.signed_in and s.ws %}

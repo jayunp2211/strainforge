@@ -527,3 +527,35 @@ a:focus-visible, summary:focus-visible, textarea:focus-visible, [tabindex]:not([
 .segtbl input[disabled] { opacity: .45; }
 .segtbl td:last-child { width: 36px; }
 .segtbl td:first-child { min-width: 84px; }
+/* progression generator: part editor */
+.partpv { display: block; width: 100%; height: auto; margin: 0 0 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; }
+.partpv path { fill: var(--accent-soft); stroke: var(--ink); stroke-width: 1.2; }
+.partpv path.hx { fill: var(--panel); }
+.partpv .thin { stroke: var(--ink-2); stroke-width: .7; }
+.partpv .axis { stroke: var(--muted); stroke-width: .8; stroke-dasharray: 10 3 2 3; }
+.partpv text { font: 600 11px var(--f-body); fill: var(--ink-2); text-anchor: middle; }
+.partpv text.end { font-weight: 400; fill: var(--muted); text-anchor: start; }
+.partpv text.end[text-anchor="end"] { text-anchor: end; }
+.seglist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.segrow { display: grid; grid-template-columns: 24px 84px minmax(0, 1.5fr) minmax(0, 1fr) 30px; gap: 8px; align-items: center; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.segn { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--panel-2); border: 1px solid var(--line-2); font-size: .74rem; font-weight: 700; }
+.segrow select, .segv input { font: inherit; font-size: .9rem; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); min-width: 0; }
+.segv { display: flex; align-items: center; gap: 5px; min-width: 0; margin: 0; }
+.segv > span { font-size: .8rem; font-weight: 700; color: var(--ink-2); }
+.segv em { font-style: normal; font-size: .78rem; color: var(--muted); }
+.segv input { width: 100%; max-width: 92px; font-family: var(--f-mono); }
+.segviews { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; }
+.segviews .btn.on { border-color: var(--accent); background: var(--accent-soft); }
+@media (max-width: 560px) { .segrow { grid-template-columns: 24px minmax(0, 1fr) 30px; } .segrow .segv { grid-column: 2; } }
+/* step-by-step tools: the questions get the widest column */
+@media (min-width: 1200px) {
+  .bench.wizbench { grid-template-columns: minmax(0, 5fr) minmax(0, 4.4fr) minmax(0, 4fr); grid-template-areas: "vars fig res" "top fig res"; }
+}
+.verdict { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: .9rem; }
+.verdict.no { border-color: var(--bad); background: var(--bad-soft); }
+.verdict .vt { font-weight: 800; font-size: 1rem; margin-bottom: 4px; }
+.verdict ul { margin: 4px 0 0; padding-left: 18px; }
+.verdict .vf { margin-top: 8px; }
+@media (min-width: 1200px) { .wizbench .figpanel figure .dwg { max-height: none; } }
+@media (max-width: 1199px) and (min-width: 901px) { .bench.wizbench { grid-template-areas: "vars res" "fig res" "top res"; } }
+@media (max-width: 900px) { .bench.wizbench { grid-template-areas: "vars" "fig" "res" "top"; } }

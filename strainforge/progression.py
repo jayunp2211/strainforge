@@ -103,263 +103,10 @@ def floor_half(x) -> float:
 
 
 # ------------------------------------------------------------------ importing a drawing
-def import_drawing(name: str, text: str) -> dict:
-    """Read a side-view drawing (DXF, mm or inch) or a CSV of Ø,length rows into a profile."""
-    name = (name or "").lower()
-    if name.endswith(".csv") or name.endswith(".txt") or ("SECTION" not in text[:20000] and "," in text[:2000]):
-        return _import_csv(text)
-    return _import_dxf(text)
-
-
-def _import_csv(text: str) -> dict:
-    segs = []
-    for raw in text.splitlines():
-        cells = [c.strip() for c in re.split(r"[;,\t]", raw) if c.strip()]
-        nums = []
-        for c in cells:
-            try:
-                nums.append(float(c))
-            except ValueError:
-                pass
-        hexa = any(c.lower() in ("hex", "h") for c in cells)
-        if len(nums) == 2:
-            segs.append({"d": nums[0], "l": nums[1], "hex": hexa})
-        elif len(nums) >= 3:
-            s = {"d": nums[0], "l": nums[2], "hex": hexa}
-            if not hexa and abs(nums[1] - nums[0]) > 1e-9:
-                s["d2"] = nums[1]
-            segs.append(s)
-    if not segs:
-        raise ValueError("No rows found. Each row needs Ø and length (or Ø start, Ø end, length) from the head down")
-    return {"profile": format_profile(segs), "notes": [f"Read {len(segs)} rows from the table."]}
-
-
-def _dxf_pairs(text):
-    lines = text.splitlines()
-    for i in range(0, len(lines) - 1, 2):
-        yield lines[i].strip(), lines[i + 1].strip()
-
-
-def _bulge_points(p1, p2, bulge, n=8):
-    if abs(bulge) < 1e-9:
-        return [p2]
-    (x1, y1), (x2, y2) = p1, p2
-    theta = 4 * math.atan(bulge)
-    c = math.hypot(x2 - x1, y2 - y1)
-    if c < 1e-12:
-        return [p2]
-    r = c / (2 * math.sin(theta / 2))
-    mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-    h = r * math.cos(theta / 2)
-    ux, uy = (x2 - x1) / c, (y2 - y1) / c
-    cx, cy = mx - uy * h, my + ux * h
-    a1 = math.atan2(y1 - cy, x1 - cx)
-    return [(cx + abs(r) * math.cos(a1 + theta * k / n), cy + abs(r) * math.sin(a1 + theta * k / n)) for k in range(1, n + 1)]
-
-
-def _parse_dxf(text: str):
-    """Return (edges, centre lines, scale). Edges are polylines [(x, y), ...]."""
-    edges, centres = [], []
-    scale = 1.0
-    pairs = list(_dxf_pairs(text))
-    for i, (c, v) in enumerate(pairs):
-        if c == "9" and v == "$INSUNITS" and i + 1 < len(pairs):
-            try:
-                u = int(pairs[i + 1][1])
-                scale = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}.get(u, 1.0)
-            except ValueError:
-                pass
-            break
-    in_ent = False
-    ent, cur = None, None
-
-    def flush():
-        if not ent or cur is None:
-            return
-        layer = (cur.get("8", "") + " " + cur.get("6", "")).upper()
-        is_cl = any(k in layer for k in ("CENTER", "CENTRE", "AXIS", "DASHDOT", "HIDDEN", "PHANTOM", "DIM"))
-        pts = []
-        if ent == "LINE":
-            pts = [(cur["10"], cur["20"]), (cur["11"], cur["21"])]
-        elif ent in ("LWPOLYLINE", "POLYLINE"):
-            vs, bs = cur.get("_v", []), cur.get("_b", [])
-            if len(vs) >= 2:
-                if cur.get("70", 0) & 1:
-                    vs, bs = vs + [vs[0]], bs + [0.0]
-                pts = [vs[0]]
-                for k in range(1, len(vs)):
-                    pts += _bulge_points(vs[k - 1], vs[k], bs[k - 1] if k - 1 < len(bs) else 0.0)
-        elif ent == "ARC":
-            cx, cy, r = cur["10"], cur["20"], cur["40"]
-            a1, a2 = math.radians(cur.get("50", 0.0)), math.radians(cur.get("51", 360.0))
-            if a2 <= a1:
-                a2 += 2 * math.pi
-            n = max(4, int((a2 - a1) / (math.pi / 24)))
-            pts = [(cx + r * math.cos(a1 + (a2 - a1) * k / n), cy + r * math.sin(a1 + (a2 - a1) * k / n)) for k in range(n + 1)]
-        if len(pts) >= 2:
-            pts = [(x * scale, y * scale) for x, y in pts]
-            (centres if is_cl else edges).append(pts)
-
-    poly_open = None
-    for c, v in pairs:
-        if c == "2" and v == "ENTITIES":
-            in_ent = True
-            continue
-        if not in_ent:
-            continue
-        if c == "0":
-            if v == "VERTEX" and poly_open is not None:
-                ent2 = {"_vertex": True}
-                cur = ent2
-                poly_open.setdefault("_pending", []).append(ent2)
-                continue
-            if poly_open is not None and v == "SEQEND":
-                vs = [(p.get("10", 0.0), p.get("20", 0.0)) for p in poly_open.get("_pending", [])]
-                poly_open["_v"] = vs
-                poly_open["_b"] = [p.get("42", 0.0) for p in poly_open.get("_pending", [])]
-                ent, cur = "POLYLINE", poly_open
-                flush()
-                poly_open, ent, cur = None, None, None
-                continue
-            flush()
-            if v == "ENDSEC":
-                break
-            ent, cur = v, {}
-            if v == "POLYLINE":
-                poly_open = cur
-            continue
-        if cur is None:
-            continue
-        if c in ("8", "6"):
-            cur[c] = v
-            continue
-        try:
-            num = float(v)
-        except ValueError:
-            continue
-        if c == "70":
-            cur["70"] = int(num)
-        elif ent == "LWPOLYLINE" and c == "10":
-            cur.setdefault("_v", []).append([num, 0.0])
-            cur.setdefault("_b", []).append(0.0)
-        elif ent == "LWPOLYLINE" and c == "20" and cur.get("_v"):
-            cur["_v"][-1][1] = num
-        elif ent == "LWPOLYLINE" and c == "42" and cur.get("_b"):
-            cur["_b"][-1] = num
-        else:
-            cur[c] = num
-    for e in edges:
-        for k, p in enumerate(e):
-            e[k] = (float(p[0]), float(p[1]))
-    return edges, centres
-
-
-def _import_dxf(text: str) -> dict:
-    edges, centres = _parse_dxf(text)
-    if not edges:
-        raise ValueError("No lines, arcs or polylines found in the drawing. Save it as an ASCII DXF of the side view")
-    xs = [x for e in edges for x, _ in e]
-    ys = [y for e in edges for _, y in e]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    notes = []
-    # The axis: a centre line if there is one, otherwise along the longer side of the outline.
-    horizontal = (x1 - x0) >= (y1 - y0)
-    axis = None
-    for cl in centres:
-        (ax, ay), (bx, by) = cl[0], cl[-1]
-        if abs(ay - by) < 1e-6 * max(1, abs(ax - bx)) and abs(ax - bx) > 0:
-            horizontal, axis = True, ay
-            break
-        if abs(ax - bx) < 1e-6 * max(1, abs(ay - by)) and abs(ay - by) > 0:
-            horizontal, axis = False, ax
-            break
-
-    def to_zr(p):
-        return (p[0], p[1]) if horizontal else (p[1], p[0])
-
-    E = [[to_zr(p) for p in e] for e in edges]
-    zs_all = [z for e in E for z, _ in e]
-    rs_all = [r for e in E for _, r in e]
-    zlo, zhi, rlo, rhi = min(zs_all), max(zs_all), min(rs_all), max(rs_all)
-    if axis is None:
-        # Full outline: symmetric about the middle. Half section: the axis is the edge with the long straight line.
-        mid = (rlo + rhi) / 2
-        pts = {(round(z, 2), round(r, 2)) for e in E for z, r in e}
-        mirrored = sum(1 for z, r in pts if (round(z, 2), round(2 * mid - r, 2)) in pts)
-        if mirrored >= 0.7 * len(pts):
-            axis = mid
-            notes.append("Read as a full outline, symmetric about its middle.")
-        else:
-            def on_edge(level):
-                tot = 0.0
-                for e in E:
-                    for (za, ra), (zb, rb) in zip(e, e[1:]):
-                        if abs(ra - level) < 1e-3 and abs(rb - level) < 1e-3:
-                            tot += abs(zb - za)
-                return tot
-            def touches(level):  # both end faces run from the axis to the outside
-                return all(any(abs(z - zend) < 1e-3 and abs(r - level) < 1e-3 for e in E for z, r in e) for zend in (zlo, zhi))
-            score = {lv: on_edge(lv) + (1e9 if touches(lv) else 0) for lv in (rlo, rhi)}
-            axis = rlo if score[rlo] >= score[rhi] else rhi
-            notes.append("Read as a half section with the axis on its straight edge.")
-    else:
-        notes.append("Used the centre line in the drawing as the axis.")
-    # Radius along the axis: the outermost edge at each position.
-    segs_all = [((za, abs(ra - axis)), (zb, abs(rb - axis))) for e in E for (za, ra), (zb, rb) in zip(e, e[1:])]
-    breaks = sorted({round(z, 4) for e in E for z, _ in e})
-    if len(breaks) < 2 or zhi - zlo <= 0:
-        raise ValueError("The drawing has no length along its axis")
-
-    def radius_at(z):
-        best = None
-        for (za, ra), (zb, rb) in segs_all:
-            lo, hi = min(za, zb), max(za, zb)
-            if lo - 1e-6 <= z <= hi + 1e-6 and hi - lo > 1e-9:
-                r = ra + (rb - ra) * (z - za) / (zb - za)
-                best = r if best is None else max(best, r)
-        return best
-
-    pieces = []
-    for za, zb in zip(breaks, breaks[1:]):
-        if zb - za < 1e-3:
-            continue
-        ra, rb = radius_at(za + 1e-4 * (zb - za)), radius_at(zb - 1e-4 * (zb - za))
-        if ra is None or rb is None or max(ra, rb) < 1e-6:
-            continue
-        pieces.append([za, zb, 2 * ra, 2 * rb])
-    if not pieces:
-        raise ValueError("Couldn't find the outline around the axis")
-    # Merge pieces that continue the same cylinder or cone.
-    merged = [pieces[0]]
-    for p in pieces[1:]:
-        q = merged[-1]
-        same_cyl = abs(q[2] - q[3]) < 0.01 and abs(p[2] - p[3]) < 0.01 and abs(q[3] - p[2]) < 0.01
-        if q[1] - p[0] > -1e-3 and not same_cyl and abs(q[3] - p[2]) < 0.01 and abs(q[2] - q[3]) > 0.01 and abs(p[2] - p[3]) > 0.01:
-            slope_q = (q[3] - q[2]) / (q[1] - q[0])
-            slope_p = (p[3] - p[2]) / (p[1] - p[0])
-            if abs(slope_q - slope_p) < 0.02 * max(abs(slope_q), 0.05):
-                q[1], q[3] = p[1], p[3]
-                continue
-        if same_cyl:
-            q[1] = p[1]
-            continue
-        merged.append(p)
-    # Head end on top: the end whose quarter has the larger diameter.
-    total = merged[-1][1] - merged[0][0]
-    q1 = max(max(p[2], p[3]) for p in merged if p[0] < merged[0][0] + total / 4 + 1e-9)
-    q4 = max(max(p[2], p[3]) for p in merged if p[1] > merged[-1][1] - total / 4 - 1e-9)
-    if q4 > q1:
-        merged = [[-p[1], -p[0], p[3], p[2]] for p in reversed(merged)]
-        notes.append("Turned the part so the head is on top.")
-    segs = []
-    for za, zb, da, db in merged:
-        s = {"d": round(da, 3), "l": round(zb - za, 3), "hex": False}
-        if abs(da - db) >= 0.01:
-            s["d2"] = round(db, 3)
-        segs.append(s)
-    notes.append(f"Found {len(segs)} segments, length {g(total, 2)} mm. A hex or a recess can't be seen in a side view: "
-                 "mark hex segments and enter the recess in the next questions.")
-    return {"profile": format_profile(segs), "notes": notes}
+def import_drawing(name: str, data) -> dict:
+    """Read the final part from a DXF, STEP or CSV file (bytes or text). See partimport."""
+    from .partimport import read_part
+    return read_part(name, data.encode("utf-8") if isinstance(data, str) else data)
 
 
 # ------------------------------------------------------------------ flow stress and loads (same equations as the force calculator)
@@ -424,6 +171,7 @@ OP_NAMES = {
     "head": "Form the head",
     "recess": "Backward extrude the recess",
     "trim": "Trim the hex",
+    "trim2": "Finish trim the hex (shave)",
     "idle": "Not used (transfer only)",
 }
 
@@ -467,10 +215,16 @@ def read_template(raw) -> dict | None:
             "source": t.get("source") if isinstance(t.get("source"), dict) else {}}
 
 
+def parse_stations(text, stations: int) -> list[int]:
+    """'6', '5,6' or '5 and 6' → [5, 6]. Empty → []."""
+    nums = sorted({int(x) for x in re.findall(r"\d+", str(text or ""))})
+    return [n for n in nums if 1 <= n <= 12][:2]
+
+
 def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square="auto", combine="yes",
-             hexmethod="trim", recess="none", rd=None, rdepth=None, limits=None, template=None) -> dict:
+             hexmethod="trim", recess="none", rd=None, rdepth=None, limits=None, template=None, trim_at=None) -> dict:
     L = dict(LIMITS, **(limits or {}))
-    out = {"notes": [], "checks": [], "warnings": []}
+    out = {"notes": [], "checks": [], "warnings": [], "impossible": []}
     V_part = sum(seg_volume(s) for s in part)
     # ---- the wire: the longest plain cylinder unless the engineer chose one
     cyl = [s for s in part if not s.get("hex") and s.get("d2") is None]
@@ -534,28 +288,47 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     rec_sep = bool(rec) and (rec["depth"] > 0.6 * rec["d"] or recess == "hex")
     # ---- the layout over the stations asked for
     need = ["extrude"] * min(n_ext, 1) + (["extrude2"] if n_ext == 2 else []) + ["preform"] * max(n_up - 1, 0) \
-        + (["head"] if n_up else []) + (["recess"] if rec and rec_sep else []) + (["trim"] if trim else [])
+        + (["head"] if n_up else []) + (["recess"] if rec and rec_sep else [])
     if rec and not rec_sep and n_up:
         need[need.index("head")] = "head+recess"
-    n_min_strict = len(need)
+    # Where the trimming happens: the stations the engineer named (one, or a trim and a finish trim), else the last.
+    trim_pos = []
+    if trim:
+        trim_pos = [p for p in (trim_at or []) if p >= 1] or [stations]
+        if trim_pos[-1] > stations:
+            out["impossible"].append(f"Trimming is set at station {trim_pos[-1]}, but there are only {stations} stations")
+            trim_pos = [p for p in trim_pos if p <= stations] or [stations]
+    elif trim_at and has_hex:
+        out["notes"].append("The hex is formed in the die, so the trimming stations you named are not used.")
+    elif trim_at:
+        out["notes"].append("The part has no hex to trim, so the trimming stations you named are not used.")
+    slots = trim_pos[0] - 1 if trim else stations  # stations free for forming, before the (first) trim
+    n_min_strict = len(need) + len(trim_pos)
     layout = list(need)
     # Combine to fit fewer stations: extrusion with the first preform, a separate recess with the head.
-    if len(layout) > stations and combine == "yes":
+    if len(layout) > slots and combine == "yes":
         if "recess" in layout and "head" in layout:
             layout.remove("recess")
             layout[layout.index("head")] = "head+recess"
             out["notes"].append("The recess is formed together with the head to save a station.")
         for ex in ("extrude2", "extrude"):
-            if len(layout) > stations and ex in layout:
+            if len(layout) > slots and ex in layout:
                 first_up = next((i for i, o in enumerate(layout) if o.split("+")[0] in ("preform", "head")), None)
                 if first_up is not None:
                     layout.remove(ex)
                     first_up = next(i for i, o in enumerate(layout) if o.split("+")[0] in ("preform", "head"))
                     layout[first_up] = ex + "+" + layout[first_up]
                     out["notes"].append("The extrusion is combined with the first upsetting blow to save a station.")
-    n_min = len(layout)
+    n_min = len(layout) + len(trim_pos)
+    if len(layout) > slots:
+        if trim:
+            out["impossible"].append(
+                f"The part needs {len(layout)} forming station{'s' if len(layout) != 1 else ''} before the hex is trimmed, "
+                f"but trimming at station {trim_pos[0]} leaves only {slots}")
+        else:
+            out["impossible"].append(f"The part needs at least {len(layout)} stations, but only {stations} are available")
     # Spread out into more stations when there is room: square first, then an extra preform blow.
-    extra = stations - len(layout)
+    extra = slots - len(layout)
     if extra > 0 and square in ("auto", "yes"):
         layout.insert(0, "square")
         extra -= 1
@@ -568,6 +341,13 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     while extra > 0:
         layout.append("idle")
         extra -= 1
+    if trim:
+        for k, pos in enumerate(trim_pos):
+            while len(layout) < pos - 1:
+                layout.append("idle")
+            layout.append("trim" if k == 0 else "trim2")
+        while len(layout) < stations:
+            layout.append("idle")
     # ---- a template keeps its layout when the new part needs the same kinds of operations
     tpl_used = False
     if template:
@@ -577,7 +357,7 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
             ops = [p for o in lay for p in o.split("+")]
             return {"ext": sum(o.startswith("extrude") for o in ops), "pre": ops.count("preform"),
                     "rec": "recess" in ops, "trim": "trim" in ops, "head": "head" in ops}
-        kt, kn = kinds(tl), kinds(need)
+        kt, kn = kinds(tl), dict(kinds(need), trim=trim)
         reason = None
         if kt["ext"] < kn["ext"]:
             reason = "this part needs more extrusion passes"
@@ -587,6 +367,8 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
             reason = "this part has a different head (recess, hex trimming or no head)"
         elif kt["ext"] > kn["ext"] and not kn["ext"]:
             reason = "this part has no extruded shank"
+        elif trim and trim_at and [i + 1 for i, o in enumerate(tl) if o.split("+")[0] in ("trim", "trim2")] != trim_pos:
+            reason = "you asked for trimming at a different station"
         if reason:
             out["checks"].append({"state": "warn", "title": "Template layout",
                                   "desc": f"The station layout of “{template['name']}” can't be kept: {reason}. "
@@ -597,6 +379,7 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 ext_mode = "two" if ext else ext_mode
             layout, tpl_used = tl, True
             stations = len(tl)
+            out["impossible"] = []  # the template's own layout is used, not the one built for the stations asked
     # ---- preform targets (ratio of the stock entering the next blow)
     n_pre = sum(o.split("+").count("preform") for o in layout)
     s_end = min(2.0, s0 * 0.85) if s0 else 0.0
@@ -619,7 +402,7 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
     peak = 0.0
     for n, op in enumerate(layout, start=1):
         st = {"n": n, "op": op, "name": op_label(op), "F": 0.0, "W": 0.0, "phi": None, "s": None, "D": None, "H": None,
-              "details": [], "tools": [], "recess": False}
+              "details": [], "tools": [], "recess": False, "calc": []}
         for part_op in op.split("+"):
             if part_op == "square":
                 F = 1.2 * A0 * m.kf(phi_wire + 0.05) / 1000
@@ -637,6 +420,11 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 stroke = sum(s["l"] for s in ext)
                 r = extrude_load(m, d_from, d_to, phi_wire + (math.log(d0 ** 2 / d_from ** 2) if d_from < d0 else 0), mu,
                                  stroke, trapped, h0=stock_h if head else L0)
+                pr = phi_wire + (math.log(d0 ** 2 / d_from ** 2) if d_from < d0 else 0)
+                st["calc"].append({"label": "Extrusion", "p": 7, "s": 12, "cells": {"C45": pr, "C48": mu, "C49": d_from, "C50": d_to,
+                                   "C51": 15, "C52": stock_h if head else L0, "C53": stroke}} if trapped else
+                                  {"label": "Extrusion", "p": 6, "s": 11, "cells": {"C45": pr, "C48": mu, "C49": d_from, "C50": d_to,
+                                   "C51": 15, "C52": stroke}})
                 ext_done += 1
                 st["F"] += r["F"]
                 st["W"] += r["W"]
@@ -662,6 +450,8 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 D = d0 * (s0 / s_t) ** (1 / 3)
                 H = V_head / area(D)
                 r = upset_load(m, V_head, stock_d, stock_h, D, H, phi_head, mu)
+                st["calc"].append({"label": "Preform", "p": 3, "s": 2, "cells": {"C45": phi_head, "C48": mu, "C49": stock_d,
+                                   "C50": D, "C51": H, "C52": stock_h}})
                 st["s"] = stock_h / stock_d
                 st["phi"], st["D"], st["H"] = r["phi"], D, H
                 st["F"] += r["F"]
@@ -678,6 +468,8 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 closed = 1.25 if has_hex and not trim else 1.0
                 r = upset_load(m, V_head, stock_d, stock_h, D_head if not has_hex else math.sqrt(4 * A_head / math.pi),
                                H_head, phi_head, mu, closed)
+                st["calc"].append({"label": "Heading", "p": 3, "s": 2, "cells": {"C45": phi_head, "C48": mu, "C49": stock_d,
+                                   "C50": D_head if not has_hex else math.sqrt(4 * A_head / math.pi), "C51": H_head, "C52": stock_h}})
                 st["s"] = stock_h / stock_d
                 st["phi"], st["D"], st["H"] = r["phi"], D_head, sum(s["l"] for s in head)
                 st["F"] += r["F"]
@@ -695,6 +487,8 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
             elif part_op == "recess" and rec:
                 Hh = sum(s["l"] for s in head)
                 r = backward_load(m, rec["deq"], rec["d_die"], Hh, phi_head, rec["depth"])
+                st["calc"].append({"label": "Recess", "p": 8, "s": 13, "cells": {"C45": phi_head, "C48": 1, "C49": rec["deq"], "C50": rec["d_die"],
+                                   "C52": Hh, "C53": Hh - rec["depth"], "C54": rec["depth"]}})
                 st["F"] += r["F"]
                 st["W"] += r["W"]
                 st["phi"] = r["phi"] if st["phi"] is None else st["phi"]
@@ -705,11 +499,22 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                 hs = [s for s in head if s.get("hex")]
                 for s in hs:
                     r = trim_load(m, s["d"] / COS30 * 1.02, s["d"], s["l"])
+                    st["calc"].append({"label": "Trimming", "p": 10, "s": 15, "cells": {"C45": phi_head, "C49": s["d"] / COS30 * 1.02,
+                                       "C50": s["l"], "C51": s["d"]}})
                     st["F"] += r["F"]
                     st["W"] += r["W"]
                     st["details"] += [(f"Trim hex AF {g(s['d'], 2)} from Ø{g(s['d'] / COS30 * 1.02, 2)}", None, ""),
                                       ("Trimming load", r["F"], "kN")]
                 cur["head"] = [("seg", dict(s)) for s in head]
+                st["D"] = max((s["d"] for s in hs), default=None)
+            elif part_op == "trim2":
+                hs = [s for s in head if s.get("hex")]
+                for s in hs:
+                    r = trim_load(m, s["d"] / COS30 * 1.02, s["d"], s["l"])
+                    st["F"] += 0.3 * r["F"]
+                    st["W"] += 0.3 * r["W"]
+                    st["details"] += [(f"Finish trim (shave) hex AF {g(s['d'], 2)}", None, ""),
+                                      ("Shaving load (≈ 0.3 × trimming load)", 0.3 * r["F"], "kN")]
                 st["D"] = max((s["d"] for s in hs), default=None)
         st["recess"] = st["recess"] or (bool(rec) and any(x["recess"] for x in st_list))
         st["shape"] = {"head": [h for h in cur["head"]], "shank": [dict(s) for s in cur["shank"]], "recess": rec if st["recess"] else None}
@@ -720,6 +525,13 @@ def generate(part: list[dict], *, mat: Mat, d0=None, stations=4, mu=0.1, square=
                head=head, shank=shank, rec=rec, trim=trim, has_hex=has_hex, layout=layout, n_min=n_min,
                n_min_strict=n_min_strict, stations=st_list, peak=peak, tpl_used=tpl_used, pre_t=ts,
                phi_head=phi_head - phi_wire, L=L)
+    # ---- things no layout can fix
+    if head and s0 > L["s_guided"] + 2.0 + 1e-9:
+        out["impossible"].append(f"The head needs an upset ratio of {g(s0, 2)} (stock length / wire Ø); four blows gather "
+                                 f"about {g(L['s_guided'] + 2.0, 2)} at most")
+    if ext and phi_ext > 2 * L["phi_trap"] + 1e-9:
+        out["impossible"].append(f"The shank reduction φ {phi_ext:.2f} is more than two trapped extrusions can do "
+                                 f"({g(2 * L['phi_trap'], 2)})")
     # ---- tools for every station, reusing the template's non-perishable tools where they fit
     tools_for(out, template)
     return out
@@ -778,7 +590,7 @@ def tools_for(res: dict, template: dict | None):
                 D_form = max(D_form, seg_dmax(h[1]) if not h[1].get("hex") else h[1]["d"] / COS30)
             else:
                 D_form = max(D_form, h[1] * (1.12 if h[0] == "cone" else 1.0))
-        if "trim" in ops:
+        if "trim" in ops or "trim2" in ops:
             hs = [s for s in res["head"] if s.get("hex")]
             af = max(s["d"] for s in hs)
             e = af / COS30

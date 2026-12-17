@@ -86,12 +86,21 @@ def test_long_profile_survives_cleaning():
     assert clean_values(BP.TOOL, {"profile": long, "junk": 1})["profile"] == long
 
 
-def _dxf(lines, extra=()):
-    out = ["0", "SECTION", "2", "ENTITIES"]
-    for a, b in zip(lines, lines[1:]):
-        out += ["0", "LINE", "8", "0", "10", str(a[0]), "20", str(a[1]), "11", str(b[0]), "21", str(b[1])]
-    out += list(extra) + ["0", "ENDSEC", "0", "EOF"]
-    return "\n".join(out)
+def _dxf(lines, poly=False, units=4):
+    import io
+
+    import ezdxf
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = units
+    msp = doc.modelspace()
+    if poly:
+        msp.add_lwpolyline(lines)
+    else:
+        for a, b in zip(lines, lines[1:]):
+            msp.add_line(a, b)
+    s = io.StringIO()
+    doc.write(s)
+    return s.getvalue()
 
 
 def test_dxf_half_section_and_full_outline():
@@ -103,10 +112,10 @@ def test_dxf_half_section_and_full_outline():
 
 
 def test_dxf_vertical_polyline_and_csv():
-    lw = ["0", "LWPOLYLINE", "8", "0", "70", "0"] + sum([["10", str(x), "20", str(y)] for x, y in
-                                                          [(0, 0), (6, 0), (6, -4), (4, -4), (4, -30), (0, -30)]], [])
-    txt = "\n".join(["0", "SECTION", "2", "ENTITIES"] + lw + ["0", "ENDSEC", "0", "EOF"])
+    txt = _dxf([(0, 0), (6, 0), (6, -4), (4, -4), (4, -30), (0, -30)], poly=True)
     assert P.import_drawing("c.dxf", txt)["profile"] == "12x4 8x26"
+    inch = P.import_drawing("i.dxf", _dxf([(0, 0), (0, 0.5), (0.25, 0.5), (0.25, 0.2), (2, 0.2), (2, 0)], units=1))
+    assert inch["profile"] == "25.4x6.35 10.16x44.45"
     assert P.import_drawing("p.csv", "13,hex,7\n10,40\n")["profile"] == "13hx7 10x40"
 
 
@@ -115,3 +124,81 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def test_dxf_sheet_with_frame_dims_and_end_view():
+    import io
+    import math
+
+    import ezdxf
+    doc = ezdxf.new("R2010", setup=True)
+    doc.header["$INSUNITS"] = 4
+    doc.layers.add("CL", linetype="CENTER")
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(-50, -80), (250, -80), (250, 120), (-50, 120)], close=True)  # sheet frame
+    msp.add_lwpolyline([(150, -80), (250, -80), (250, -40), (150, -40)], close=True)  # title block
+    msp.add_text("PART 123", dxfattribs={"height": 3}).set_placement((155, -55))
+    prof, z, top = [(15, 7), (21, 2.5), (10, 12), (8.9, 28)], 0.0, [(0, 0)]
+    for d, l in prof:
+        top += [(z, d / 2), (z + l, d / 2)]
+        z += l
+    top.append((z, 0))
+    msp.add_lwpolyline(top)
+    msp.add_lwpolyline([(x, -y) for x, y in top])
+    msp.add_line((-5, 0), (z + 5, 0), dxfattribs={"layer": "CL"})
+    msp.add_linear_dim(base=(0, 30), p1=(0, 10), p2=(z, 5)).render()
+    msp.add_lwpolyline([(-25 + 7.5 * math.cos(math.radians(60 * k)), 60 + 7.5 * math.sin(math.radians(60 * k)))
+                        for k in range(6)], close=True)  # end view
+    msp.add_circle((-25, 60), 10.5)
+    buf = io.BytesIO()
+    s = io.StringIO()
+    doc.write(s)
+    r = P.import_drawing("sheet.dxf", s.getvalue())
+    assert r["profile"] == "15x7 21x2.5 10x12 8.9x28"
+    doc2 = ezdxf.new("R2010")
+    doc2.modelspace().add_lwpolyline(top)
+    doc2.modelspace().add_lwpolyline([(x, -y) for x, y in top])
+    doc2.write(buf, fmt="bin")
+    assert P.import_drawing("bin.dxf", buf.getvalue())["profile"] == "15x7 21x2.5 10x12 8.9x28"
+
+
+def test_step_models():
+    import pathlib
+    here = pathlib.Path(__file__).parent / "data"
+    bolt = P.import_drawing("bolt.step", (here / "bolt.step").read_bytes())
+    assert bolt["profile"] == "13hx7 21x2.5 10x12 8.9x27.2 8.9>7.3x0.8"
+    pin = P.import_drawing("pin.stp", (here / "pin.step").read_bytes())
+    assert pin["profile"] == "16x10 16>10x4 10x26"
+
+
+def test_dwg_is_refused_with_a_way_out():
+    import pytest
+    with pytest.raises(ValueError, match="DXF"):
+        P.import_drawing("part.dwg", b"AC1032\x00\x00binary")
+
+
+def test_trim_station_and_finish_trim():
+    r = run(stations=6, trim_at="5,6")
+    assert r["layout"][4:] == ["trim", "trim2"] and r["verdict"]["ok"]
+    r = run(stations=6, trim_at="6")
+    assert r["layout"][-1] == "trim" and r["layout"].count("trim") == 1
+
+
+def test_says_no_when_not_possible():
+    for kw in ({"stations": 2}, {"stations": 6, "trim_at": "2"}, {"stations": 4, "trim_at": "7"}, {"d0": 6},
+               {"capacity": 100}):
+        r = run(**kw)
+        assert r["verdict"]["ok"] is False and r["verdict"]["reasons"], kw
+        assert r["kpis"][0]["text"] == "No"
+    assert run()["verdict"]["ok"]
+
+
+def test_workspace_material_values_are_used():
+    a, b = run(material="Mine", mat_C=900, mat_n=0.2), run()
+    assert a["kpis"][0]["value"] > b["kpis"][0]["value"]
+    assert "C 900" in a["auto"]["hints"]["material"]
+
+
+def test_station_links_open_the_force_calculator():
+    links = [l for row in run()["tables"][0]["rows"] if isinstance(row[-1], list) for l in row[-1]]
+    assert links and all(l["href"].startswith("/calculator?") and "p=" in l["href"] for l in links)
